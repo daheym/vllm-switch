@@ -4,6 +4,8 @@ Manage Docker-hosted vLLM models from a small web dashboard. Keep several models
 
 The dashboard runs on the Docker host. It uses the Python standard library and the Docker CLI, with no build step or external frontend assets.
 
+![A screenshot of vLLM Switch UI with 2 models loaded.](.img/screenshot_2models.png)
+
 ## Quick start on the host
 
 Use Linux with Python 3.10+ and access to a local Docker engine. The dashboard discovers running and stopped `vllm/vllm-openai` containers. You can also create containers from a locally installed vLLM image. Running models requires a compatible GPU and Docker GPU support.
