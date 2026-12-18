@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · vLLM Switch</title>
+  <meta name="theme-color" content="#161617">
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/login.js"></script>
+</head>
+<body class="login-page">
+  <main class="login-panel">
+    <div class="brand"><img src="/mark.svg" alt="" width="26" height="26">vLLM Switch</div>
+    <h1>Sign in</h1>
+    <form method="post" hidden>
+      <label class="field"><span id="label">Password</span>
+        <input name="password" type="password" autocomplete="current-password" maxlength="256" required>
+      </label>
+      <div id="enroll" hidden>
+        <label class="field">New password
+          <input name="new" type="password" autocomplete="new-password" minlength="12" maxlength="256" disabled required>
+          <span class="hint">Use at least 12 characters.</span>
+        </label>
+        <label class="field">Confirm password
+          <input name="confirm" type="password" autocomplete="new-password" maxlength="256" disabled required>
+        </label>
+      </div>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+    <p class="error" role="alert"></p>
+    <noscript>Enable JavaScript to sign in.</noscript>
+  </main>
+</body>
+</html>

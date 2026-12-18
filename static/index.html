@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vLLM Switch</title>
+  <meta name="theme-color" content="#161617">
+  <link rel="icon" href="/mark.svg">
+  <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="topbar">
+      <div class="brand"><img src="/mark.svg" alt="" width="27" height="27">vLLM Switch</div>
+      <nav aria-label="Dashboard">
+        <a id="open-webui" class="link" hidden target="_blank" rel="noopener noreferrer">Open WebUI <span data-icon="external"></span></a>
+        <span class="divider"></span>
+        <button class="icon" data-click="activity" title="Activity" aria-label="Activity" data-icon="history"></button>
+        <button class="icon" data-click="settings" title="Settings" aria-label="Settings" data-icon="settings"></button>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="toolbar">
+      <h1>Models</h1>
+      <button class="icon refresh" title="Refresh status" aria-label="Refresh status" data-click="refresh" data-icon="refresh"></button>
+      <button class="primary" data-click="add" id="add" disabled><span data-icon="plus"></span>Add model</button>
+    </div>
+    <div id="error" class="notice error" role="alert" hidden></div>
+    <div id="progress" class="notice" role="status" hidden></div>
+    <section id="hardware" aria-label="Memory usage" hidden></section>
+    <section id="cards" aria-label="Model containers">
+      <div class="empty"><span class="spinner"></span> Checking Docker…</div>
+    </section>
+    <footer hidden><span class="dot"></span><span id="host"></span><span class="sep">·</span><span id="running"></span></footer>
+  </main>
+  <dialog aria-labelledby="modal-title" id="modal"></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

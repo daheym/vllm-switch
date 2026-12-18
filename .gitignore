@@ -1,0 +1,20 @@
+# Local state and configuration
+.data/
+.env
+.env.*
+*.env
+!.env.example
+login.json
+registration.json
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
