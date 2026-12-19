@@ -85,10 +85,12 @@ Switch runs one operation at a time. It protects auto-remove containers and chec
 
 Registration is optional. It requires the authenticated LAN service, `OPEN_WEBUI_CONTAINER` and a running Open WebUI container on a user-defined Docker network. Switch contacts that container on port 8080. **Settings → Open WebUI URL** controls chat links in the browser only.
 
-1. In Open WebUI, obtain an administrator [API key](https://docs.openwebui.com/reference/api/). If endpoint restrictions are enabled, allow GET `/openai/config`, POST `/openai/verify` and POST `/openai/config/update`.
+1. In Open WebUI, obtain an administrator [API key](https://docs.openwebui.com/reference/api/). If endpoint restrictions are enabled, allow GET `/openai/config`, GET `/api/models`, POST `/openai/verify` and POST `/openai/config/update`.
 2. In Switch, open **Settings → Open WebUI registration → Connect**. Enter the key. Connecting checks access and leaves existing providers unchanged.
 3. In **Add model**, keep **Register in Open WebUI on start** checked. Switch joins the shared network and generates a separate vLLM key if you leave the field blank. The model key is stored in the container environment.
-4. Start the model. Once ready, Switch asks Open WebUI to verify the model ID and adds an OpenAI-compatible provider. Refresh the Open WebUI model list.
+4. Start the model. Once ready, Switch asks Open WebUI to verify the model ID, adds an OpenAI-compatible provider and refreshes the model list.
+
+After a start, wake or switch, Switch refreshes Open WebUI's model list for matching connections, including existing Compose containers. This lets API clients resume chats without opening the Open WebUI model picker first. Starting a Compose container alone never creates a provider. If you start a server outside Switch, refresh the model list in Open WebUI before retrying a missing model.
 
 Use **⋯ → Register in Open WebUI** to retry or register an existing running container with a vLLM key on the shared network. Registration failure leaves the model running. Switch recognizes Docker names and aliases and preserves disabled providers and differing keys. Avoid concurrent admin edits because Open WebUI updates the entire connection list.
 

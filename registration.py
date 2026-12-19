@@ -1,4 +1,4 @@
-"""Append verified vLLM connections using Open WebUI's administrator API."""
+"""Register vLLM connections and refresh Open WebUI's model list."""
 
 import http.client
 import ipaddress
@@ -16,6 +16,7 @@ URLS = "OPENAI_API_BASE_URLS"
 KEYS = "OPENAI_API_KEYS"
 CONFIGS = "OPENAI_API_CONFIGS"
 ENABLED = "ENABLE_OPENAI_API"
+MODELS_PATH = "/api/models?refresh=true"
 
 
 def validate(config):
@@ -53,13 +54,13 @@ class OpenWebUI:
             headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
             conn.request(
                 "GET" if body is None else "POST",
-                "/openai/" + path,
+                path,
                 None if body is None else json.dumps(body),
                 headers,
             )
             response = conn.getresponse()
             if response.status != 200:
-                if path == "verify":
+                if path == "/openai/verify":
                     raise Problem(
                         f"Open WebUI could not verify the vLLM endpoint (HTTP {response.status}). Check the model key and shared network."
                     )
@@ -79,24 +80,41 @@ class OpenWebUI:
             conn.close()
 
     def config(self):
-        config = self.request("config")
+        config = self.request("/openai/config")
         validate(config)
         return config
 
-    def register(self, model):
+    def refresh_models(self):
+        # Chat clients can call /api/v1/chat/completions without first listing
+        # models. Open WebUI may still have the list from when vLLM was down.
+        listing = self.request(MODELS_PATH)
+        if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
+            raise Problem("Open WebUI returned an unexpected model list.")
+
+    def register(self, model, *, create=True):
         config = self.config()
         urls = {url.rstrip("/").lower() for url in model.internal_urls}
         for i, url in enumerate(config[URLS]):
             if url.rstrip("/").lower() in urls:
                 if config[CONFIGS].get(str(i), {}).get("enable", True) is False:
+                    if not create:
+                        return ""
                     raise Problem(
                         "This connection is disabled in Open WebUI. Enable it there to use it."
                     )
                 if config[KEYS][i] != model.key:
+                    if not create:
+                        return ""
                     raise Problem(
                         "This endpoint already has a different key in Open WebUI. Check it there."
                     )
-                return "Already registered in Open WebUI."
+                self.refresh_models()
+                return "Already registered in Open WebUI. Model list refreshed."
+
+        # Existing Compose containers only opt in to provider creation through
+        # the explicit Register action. Starting them must never add a provider.
+        if not create:
+            return ""
 
         settings = {
             "enable": True,
@@ -106,7 +124,7 @@ class OpenWebUI:
             "connection_type": "local",
         }
         listing = self.request(
-            "verify", {"url": model.internal_url, "key": model.key, "config": settings}
+            "/openai/verify", {"url": model.internal_url, "key": model.key, "config": settings}
         )
         models = listing.get("data") if isinstance(listing, dict) else None
         if not isinstance(models, list) or not any(
@@ -122,11 +140,12 @@ class OpenWebUI:
         config[CONFIGS][index] = settings
         config[URLS].append(model.internal_url)
         config[KEYS].append(model.key)
-        if self.request("config/update", config) != config:
+        if self.request("/openai/config/update", config) != config:
             raise Problem(
                 "Open WebUI did not confirm the change. Check its connections before retrying."
             )
-        return "Registered in Open WebUI."
+        self.refresh_models()
+        return "Registered in Open WebUI. Model list refreshed."
 
 
 class Registration:
@@ -168,7 +187,7 @@ class Registration:
                 json.dump({"id": ident, "network": network, "key": key}, file)
             os.replace(file.name, self.path)
 
-    def register(self, model):
+    def register(self, model, *, create=True):
         with self.lock:
             if not self.path.is_file():
                 raise Problem("Connect Open WebUI in Settings first.")
@@ -178,4 +197,4 @@ class Registration:
                 raise Problem("The Open WebUI container changed. Reconnect in Settings.")
             if not model.internal_url or not model.key or model.webui_network != network:
                 raise Problem("A shared Docker network and a vLLM key are required.")
-            return OpenWebUI(address, link["key"]).register(model)
+            return OpenWebUI(address, link["key"]).register(model, create=create)

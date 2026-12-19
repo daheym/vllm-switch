@@ -35,6 +35,9 @@ http.createServer((req, res) => {
     object:'list',data:[process.env.MODEL,process.env.MODEL+'-adapter'].map(
       id=>({id,object:'model',owned_by:'local',created:1}))}));
   if(req.url === '/metrics') return res.end('vllm:num_requests_running 0');
+  if(req.url === '/v1/chat/completions') return res.end(JSON.stringify({
+    id:'test',object:'chat.completion',model:process.env.MODEL+'-adapter',created:1,
+    choices:[{index:0,message:{role:'assistant',content:'OK'},finish_reason:'stop'}]}));
   res.writeHead(404);
   res.end();
 }).listen(8000,'0.0.0.0')
@@ -148,15 +151,28 @@ def exercise(root, server, models):
     assert after[CONFIGS]["1"]["model_ids"] == []
     visible = {m["id"] for m in api(ip, "/api/models", token)["data"]}
     assert {"first", "first-adapter", "second", "second-adapter"} <= visible, visible
-    ops.run({"action": "stop", "id": models[1]})
-    assert after == client.config()
-    assert "Already registered" in ops.run({"action": "start", "id": models[1]})
-    assert after == client.config()
+    # Test both a pre-existing Compose alias and a Switch-created provider.
+    # Simulate opening Open WebUI while one provider is down, then using an
+    # API-only client immediately after restart, without another model listing.
+    for ident, adapter in zip(models, ("first-adapter", "second-adapter")):
+        ops.run({"action": "stop", "id": ident})
+        offline = api(ip, "/api/models?refresh=true", key)["data"]
+        assert offline and adapter not in {m["id"] for m in offline}
+        assert after == client.config()
+        assert "Already registered" in ops.run({"action": "start", "id": ident})
+        response = api(
+            ip,
+            "/api/v1/chat/completions",
+            key,
+            {"model": adapter, "messages": [{"role": "user", "content": "Hello"}]},
+        )
+        assert response["choices"][0]["message"]["content"] == "OK"
+        assert after == client.config()
     link.configure({"disconnect": True})
     assert not link.status()["connected"]
     assert after == client.config()
     print(
-        "Alias deduplication, registration, model discovery, stop/restart and disconnect passed.",
+        "Registration, model discovery, chat after both restarts and disconnect passed.",
         flush=True,
     )
 
@@ -179,7 +195,7 @@ def main(image):
                     "--network-alias",
                     "baseline" if name == "first" else name,
                     "--label",
-                    "model-webui.created=true",
+                    f"model-webui.created={'true' if name == 'second' else 'false'}",
                     "--init",
                     "-e",
                     "VLLM_API_KEY=" + key,
@@ -214,6 +230,8 @@ def main(image):
                 "ENABLE_OPENAI_API=true",
                 "-e",
                 "ENABLE_API_KEYS=true",
+                "-e",
+                "AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST=2",
                 "-e",
                 "WEBUI_AUTH=true",
                 "-e",

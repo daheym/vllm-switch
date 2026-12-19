@@ -156,12 +156,14 @@ class Operations:
             self.check_idle(old)
         result = self.activate(model, donors)
         # A provider error must not roll back a healthy container switch.
-        if connected and model.managed and model.internal_url and model.key:
-            self.progress(f"Registering {model.title} in Open WebUI…")
+        if connected and model.internal_url and model.key:
+            self.progress("Updating the Open WebUI model list…")
             try:
-                result += " " + self.registration.register(model)
+                message = self.registration.register(model, create=model.managed)
+                if message:
+                    result += " " + message
             except Problem as error:
-                raise Problem(f"{result} Registration failed. {error}") from None
+                raise Problem(f"{result} Open WebUI update failed. {error}") from None
         return result
 
     def activate(self, model, donors):

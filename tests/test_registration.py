@@ -7,7 +7,7 @@ import secrets
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import registration
 import runtime
@@ -47,7 +47,38 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(Problem, "changed"):
             self.client.register(self.model)
         self.assertEqual(self.request.call_count, 3)
-        self.assertNotIn("config/update", [call.args[0] for call in self.request.call_args_list])
+        self.assertNotIn("/openai/config/update", [c.args[0] for c in self.request.call_args_list])
+
+    def test_existing_alias_refreshes_without_writing_provider_config(self):
+        self.old[URLS][0] = "http://alias:8000/v1/"
+        self.old[KEYS][0] = self.model.key
+        self.old[CONFIGS]["0"]["enable"] = True
+        self.request.side_effect = [self.old, {"data": [{"id": "new"}]}]
+        self.assertIn("refreshed", self.client.register(self.model, create=False))
+        self.assertEqual(
+            self.request.call_args_list,
+            [call("/openai/config"), call("/api/models?refresh=true")],
+        )
+
+    def test_compose_start_skips_unlisted_disabled_or_mismatched_providers(self):
+        for url, enabled, key in [
+            ("http://other:8000/v1", True, self.model.key),
+            (self.model.internal_url, False, self.model.key),
+            (self.model.internal_url, True, "other"),
+        ]:
+            with self.subTest(url=url, enabled=enabled):
+                self.old[URLS][0] = url
+                self.old[CONFIGS]["0"]["enable"] = enabled
+                self.old[KEYS][0] = key
+                self.request.reset_mock()
+                self.request.return_value = self.old
+                self.assertEqual(self.client.register(self.model, create=False), "")
+                self.request.assert_called_once_with("/openai/config")
+
+    def test_refresh_rejects_an_invalid_model_list(self):
+        self.request.return_value = {"error": "unavailable"}
+        with self.assertRaisesRegex(Problem, "unexpected model list"):
+            self.client.refresh_models()
 
     def test_wrong_service_is_not_added(self):
         self.request.side_effect = [self.old, {"data": [{"id": "someone-else"}]}]
