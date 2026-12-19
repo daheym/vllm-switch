@@ -19,15 +19,19 @@ class Problem(Exception):
     """A message safe to display in the UI."""
 
 
-def command(*args, timeout=8, env=None):
+class CommandTimeout(Problem):
+    """The client timed out and Docker might still be working."""
+
+
+def command(*args, timeout=8, env=None, stdin=None):
     try:
         return subprocess.run(
-            args, capture_output=True, text=True, timeout=timeout, check=True, env=env
+            args, capture_output=True, text=True, timeout=timeout, check=True, env=env, input=stdin
         ).stdout.strip()
     except FileNotFoundError:
         raise Problem(f"{args[0]} is not installed or is missing from PATH.") from None
     except subprocess.TimeoutExpired:
-        raise Problem(f"{args[0]} timed out. Check the current container state.") from None
+        raise CommandTimeout(f"{args[0]} timed out. Check the current container state.") from None
     except subprocess.CalledProcessError as e:
         # Never forward a command, docker inspect output or a container's raw stderr.
         error = e.stderr.lower()
@@ -105,6 +109,48 @@ def option(command, flag, default=None):
     return default
 
 
+def startup_adapters(args):
+    """Keep adapters declared by the container out of the live unload controls."""
+    names = set()
+    reading = False
+    for arg in args:
+        if arg.startswith("--"):
+            reading = arg == "--lora-modules"
+            if not arg.startswith("--lora-modules="):
+                continue
+            arg = arg.split("=", 1)[1]
+        elif not reading:
+            continue
+        if arg.startswith(("{", "[")):
+            try:
+                obj = json.loads(arg)
+                for item in obj if isinstance(obj, list) else [obj]:
+                    names.add(item["name"])
+            except (ValueError, KeyError, TypeError):
+                return None
+        else:
+            names.add(arg.split("=", 1)[0])
+    return names
+
+
+def compose_service(labels):
+    """Only a host-pinned Compose file can be edited. Never trust a label as a path."""
+    path = os.environ.get("VLLM_COMPOSE_FILE", "")
+    project = labels.get("com.docker.compose.project", "")
+    service = labels.get("com.docker.compose.service", "")
+    if (
+        os.path.isabs(path)
+        and labels.get("com.docker.compose.project.config_files") in (path, path + ",-")
+        and labels.get("com.docker.compose.project.working_dir") == os.path.dirname(path)
+        and labels.get("com.docker.compose.container-number") == "1"
+        and labels.get("com.docker.compose.oneoff", "").lower() == "false"
+        and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project)
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", service)
+    ):
+        return service
+    return None
+
+
 def address(container, port):
     # For stopped containers only report the configured port. Never probe a port
     # that Docker has not actually assigned to this running container.
@@ -155,6 +201,13 @@ class Model:
     managed: bool = False
     started: str = ""
     restarts: int = 0
+    lora_rank: int = 0
+    lora_runtime: bool = False
+    lora_local: bool = False
+    fixed_adapters: set | None = field(default_factory=set)
+    removable: list[str] = field(default_factory=list)
+    listed: bool = False
+    compose_service: str | None = None
 
     @classmethod
     def from_docker(cls, c):
@@ -171,6 +224,9 @@ class Model:
         repo = option(args, "--model", default_repo)
         alias = option(args, "--served-model-name", repo)
         context = numeric(option(args, "--max-model-len"))
+        rank = numeric(option(args, "--max-lora-rank", 16)) if "--enable-lora" in args else 0
+        live = env.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "").strip().lower() in ("1", "true")
+        library = os.environ.get("VLLM_ADAPTERS_DIR")
         status = {
             "created": "stopped",
             "exited": "failed" if state.get("ExitCode") not in (0, 137, 143) else "stopped",
@@ -194,6 +250,17 @@ class Model:
             managed=(cfg.get("Labels") or {}).get("model-webui.created") == "true",
             started=state.get("StartedAt", ""),
             restarts=c.get("RestartCount", 0),
+            lora_rank=int(rank or 0),
+            lora_runtime=bool(rank and live),
+            lora_local=bool(library)
+            and any(
+                mount.get("Type") == "bind"
+                and mount.get("Source") == os.path.realpath(library)
+                and mount.get("Destination") == "/adapters"
+                for mount in c.get("Mounts", [])
+            ),
+            fixed_adapters=startup_adapters(args),
+            compose_service=compose_service(cfg.get("Labels") or {}),
         )
 
     def public(self):
@@ -218,6 +285,12 @@ class Model:
                 "started",
                 "internal_url",
                 "managed",
+                "lora_rank",
+                "lora_runtime",
+                "lora_local",
+                "removable",
+                "listed",
+                "compose_service",
             )
         }
 
@@ -225,13 +298,16 @@ class Model:
     def active(self):
         return self.status in ("running", "serving", "loading", "sleeping", "restarting")
 
-    def request(self, path, *, post=False):
+    def request(self, path, *, post=False, body=None):
         if not self.endpoint:
             raise Problem("No vLLM port is available.")
         conn = http.client.HTTPConnection(*self.endpoint, timeout=180 if post else 1.5)
         try:
             headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
-            conn.request("POST" if post else "GET", path, headers=headers)
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(body).encode()
+            conn.request("POST" if post else "GET", path, body=body, headers=headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise Problem(f"vLLM returned HTTP {response.status} for {path}.")
@@ -251,6 +327,30 @@ class Model:
         except (Problem, ValueError, TypeError, KeyError):
             return False
 
+    def list_weights(self):
+        try:
+            models = json.loads(self.request("/v1/models"))["data"]
+            if (
+                not isinstance(models, list)
+                or not models
+                or not all(isinstance(m, dict) and isinstance(m.get("id"), str) for m in models)
+            ):
+                raise ValueError()
+        except (ValueError, KeyError, TypeError):
+            raise Problem("Could not verify the vLLM model list.") from None
+        self.weights = [m["id"] for m in models]
+        self.listed = True
+        if self.lora_runtime and self.fixed_adapters is not None:
+            self.removable = [
+                m["id"]
+                for m in models
+                if m.get("parent") and m["id"] != self.alias and m["id"] not in self.fixed_adapters
+            ]
+        base = models[0]
+        self.context = base.get("max_model_len") or self.context
+        if self.repo == self.name and base.get("root"):
+            self.repo = base["root"]
+
     def probe(self, full=True):
         if self.status != "running" or not self.endpoint:
             return self
@@ -266,13 +366,8 @@ class Model:
         if not full:
             return self
         try:
-            models = json.loads(self.request("/v1/models"))["data"]
-            self.weights = [m["id"] for m in models if isinstance(m.get("id"), str)] or [self.alias]
-            base = models[0]
-            self.context = base.get("max_model_len") or self.context
-            if self.repo == self.name and base.get("root"):
-                self.repo = base["root"]
-        except (Problem, ValueError, IndexError, KeyError, AttributeError, TypeError):
+            self.list_weights()
+        except Problem:
             pass
         try:
             stats = self.request("/metrics")
@@ -365,6 +460,8 @@ def images():
 
 def create(data, *, registration=False):
     """Create a stopped server. No user-supplied Docker flags or paths."""
+    import adapters
+
     if os.environ.get("VLLM_CONTAINERS"):
         raise Problem("New containers are disabled while VLLM_CONTAINERS is set.")
     repo, image, name = (data.get(k) for k in ("repo", "image", "name"))
@@ -404,6 +501,7 @@ def create(data, *, registration=False):
             raise Problem("Enter a vLLM API key with 16–256 printable characters and no spaces.")
         extra = ["--network", network, "--env", "VLLM_API_KEY"]
         env = dict(os.environ, VLLM_API_KEY=key)
+    mounts, modules = adapters.startup(data.get("adapters", []), repo, name)
     docker(
         "create",
         "--pull=never",
@@ -419,6 +517,7 @@ def create(data, *, registration=False):
         "model-webui-cache:/root/.cache/huggingface",
         "--label",
         "model-webui.created=true",
+        *mounts,
         *extra,
         image,
         repo,
@@ -430,6 +529,7 @@ def create(data, *, registration=False):
         str(context),
         "--load-format",
         "safetensors",
+        *modules,
         timeout=30,
         env=env,
     )

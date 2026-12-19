@@ -4,6 +4,7 @@ Run from project root with python tests/docker_smoke.py and Playwright installed
 Only the generated names are discoverable by this test's server.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,7 @@ STUB = r"""
 const http = require("node:http");
 process.on('SIGTERM', () => process.exit(0));
 let asleep = false;
+let adapter;
 if (process.env.MODE === 'fail') process.exit(1);
 http.createServer((req, res) => {
   const name = process.env.MODE;
@@ -31,7 +33,23 @@ http.createServer((req, res) => {
   if (req.url === '/health' && name === 'slow') res.statusCode = 503;
   if (req.url === '/is_sleeping') return res.end(JSON.stringify({is_sleeping: asleep}));
   if (req.url === '/v1/models') return res.end(JSON.stringify({
-    data:[{id:name, max_model_len:16384}, {id:name+'-adapter',parent:name}]}));
+    data:[{id:name, max_model_len:16384}, {id:name+'-adapter',parent:name},
+      ...(adapter ? [{id:adapter,parent:name}] : [])]}));
+  if (req.url === '/v1/load_lora_adapter' || req.url === '/v1/unload_lora_adapter') {
+    let data = '';
+    req.on('data', chunk => data += chunk);
+    req.on('end', () => {
+      const body = JSON.parse(data);
+      if (body.lora_name !== 'extra' || req.method !== 'POST' ||
+          req.headers['content-type'] !== 'application/json') return res.writeHead(400).end();
+      if (req.url === '/v1/load_lora_adapter') {
+        if (body.lora_path !== '/adapters/extra') return res.writeHead(400).end();
+        adapter = body.lora_name;
+      } else adapter = null;
+      res.end('OK');
+    });
+    return;
+  }
   if (req.url === '/metrics') return res.end('vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n');
   res.end();
 }).listen(8000, '0.0.0.0');
@@ -72,7 +90,20 @@ def exercise(page, base, names):
 
     expect(card("alpha").locator(".status")).to_have_text("Serving")
     click(card("alpha"), "Choose weights for Alpha")
+    click(page, "Load adapter")
+    page.locator("dialog select.source").select_option("extra")
+    expect(page.locator("dialog")).to_contain_text("Rank 8")
+    click(page, "Load adapter")
+    message("Loaded extra")
+    click(card("alpha"), "Choose weights for Alpha")
+    page.locator('input[value="extra"]').check()
+    click(page, "Unload selected")
+    click(page, "Unload adapter")
+    message("Unloaded extra")
+    click(card("alpha"), "Choose weights for Alpha")
+    expect(page.locator('input[value="extra"]')).to_have_count(0)
     page.locator('input[value="alpha-adapter"]').check()
+    expect(page.locator("#unload-lora")).to_be_hidden()
     click(page, "Save")
     page.reload()
     expect(card("alpha").locator(".weight")).to_have_text("alpha-adapter")
@@ -136,6 +167,14 @@ def main():
     prefix = "model-webui-test-" + uuid.uuid4().hex[:8] + "-"
     names = {name: prefix + name for name in ("alpha", "beta", "fail", "slow")}
     os.environ["VLLM_CONTAINERS"] = ",".join(names.values())
+    library = tempfile.TemporaryDirectory()
+    os.environ["VLLM_ADAPTERS_DIR"] = library.name
+    directory = Path(library.name) / "extra"
+    directory.mkdir()
+    (directory / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 8, "base_model_name_or_path": "test/model"})
+    )
+    (directory / "adapter_model.safetensors").write_bytes(b"fixture")
     created = []
     try:
         for mode, name in names.items():
@@ -147,6 +186,10 @@ def main():
                 name,
                 "--env",
                 "MODE=" + mode,
+                "--env",
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1",
+                "--mount",
+                f"type=bind,src={library.name},dst=/adapters,readonly",
                 "-p",
                 "127.0.0.1::8000",
                 "node:22-bookworm-slim",
@@ -154,8 +197,13 @@ def main():
                 "-e",
                 STUB,
                 "--",
+                "--model",
+                "test/model",
                 "--served-model-name",
                 mode,
+                "--enable-lora",
+                "--lora-modules",
+                f"{mode}-adapter=/startup",
                 "--enable-sleep-mode",
                 "--gpu-memory-utilization",
                 "0.3",
@@ -181,6 +229,7 @@ def main():
     finally:
         if created:
             docker("rm", "--force", *created)
+        library.cleanup()
     print("Docker + browser smoke test passed.")
 
 

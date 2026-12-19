@@ -11,6 +11,8 @@ const storage = {
 };
 const small = matchMedia('(max-width: 700px)');
 const isServing = m => m.status === 'serving';
+const canSaveAdapter = m => state?.login && m.compose_service && !m.ephemeral &&
+  (m.status === 'stopped' || isServing(m));
 const canStart = m => ['stopped', 'failed', 'sleeping'].includes(m.status);
 const canStop = m => !['stopped', 'failed', 'dead', 'paused'].includes(m.status) && !m.ephemeral;
 const modelById = id => state?.models.find(m => m.id === id);
@@ -123,7 +125,9 @@ function card(m, hue) {
           <dd>${m.budget ? (budget(m) ? `${size(budget(m))} <small>(${percent(m.budget)})</small>` : percent(m.budget)) : 'Default'}</dd></div>
         <div><dt>${icon('context')}Context window</dt><dd>${esc(context || 'Auto')}${context ? ' tokens' : ''}</dd></div>
         <div><dt>${icon('layers')}Weights</dt><dd>${serving
-          ? `<button class="weight" data-click="weights" aria-label="Choose weights for ${title}"><span>${esc(weightText)}</span>${icon('down',15)}</button>` : esc(weightText)}</dd></div>
+          ? `<button class="weight" data-click="weights" aria-label="Choose weights for ${title}"><span>${esc(weightText)}</span>${icon('down',15)}</button>` : esc(weightText)}
+          ${canSaveAdapter(m) ? `<button class="add-lora subtle" data-click="add-lora" aria-label="Add LoRA adapter to ${title}" title="Add LoRA adapter" ${disabled}>${icon('plus',14)}LoRA</button>` : ''}
+        </dd></div>
       </dl>
       <div class="card-bottom">${buttons.join('')}</div>
     </div>`;
@@ -306,10 +310,20 @@ function chatURL(id) {
 }
 function weights(m) {
   const selected = weight(m);
+  const live = m.lora_runtime && m.listed;
+  const persistent = canSaveAdapter(m);
   popup('Weights for ' + m.title, `<p>Choose the model ID for new chats opened here. LoRA adapters use the running base model without restarting it.</p>
     ${m.weights.map(id => `<label class="choice"><input type="radio" name="weight" value="${esc(id)}" ${id === selected ? 'checked' : ''}>
       <span>${id === m.weights[0] ? 'Base model' : 'LoRA adapter'}<small>${esc(id)}</small></span></label>`).join('')}
-    <p class="hint">Open WebUI needs a connection to this server. Other API clients keep their own model selection.</p>
+    <div class="adapter-tools">
+      ${persistent ? `<button type="button" class="secondary" id="save-lora">${icon('plus',15)}Add LoRA adapter</button>` : ''}
+      ${live ? `<button type="button" class="secondary" id="load-lora">${icon('plus',15)}Load adapter</button>
+        <button type="button" class="subtle stop" id="unload-lora" hidden>Unload selected</button>` : ''}
+    </div>
+    ${persistent ? '<p class="hint">Adding a startup adapter requires a restart. You can review it first.</p>' : ''}
+    ${live ? '<p class="hint">Live adapters last until the server restarts. Startup adapters stay configured.</p>' : ''}
+    ${!persistent && !live ? `<p class="hint">${m.lora_runtime ? 'Could not verify the adapter list. Refresh and retry.' :
+        'Live loading is off. To add a startup adapter here, configure a trusted Compose file on the host.'}</p>` : ''}
     <div class="actions"><button type="button" class="cancel" data-click="close">Cancel</button>
       <button type="submit" class="subtle">Save</button>
       ${webui() ? `<a class="primary" id="open-chat" href="${esc(chatURL(selected))}" target="_blank" rel="noopener noreferrer">Open chat ${icon('external',16)}</a>` : ''}</div>`, form => {
@@ -321,15 +335,29 @@ function weights(m) {
     modal.close();
     render();
   }
-  if ($('#open-chat')) {
-    modal.querySelector('form').onchange = e => $('#open-chat').href = chatURL(e.target.value);
-    $('#open-chat').onclick = () => save(modal.querySelector('input:checked').value);
+  const current = () => modal.querySelector('input:checked').value;
+  const update = () => {
+    if ($('#open-chat')) $('#open-chat').href = chatURL(current());
+    if (live) $('#unload-lora').hidden = !m.removable.includes(current());
+  };
+  modal.querySelector('form').onchange = update;
+  if ($('#open-chat')) $('#open-chat').onclick = () => save(current());
+  if (persistent) $('#save-lora').onclick = () => addStartupAdapter(m);
+  if (live) {
+    $('#load-lora').onclick = () => loadAdapter(m);
+    $('#unload-lora').onclick = () => {
+      const id = current();
+      popup('Unload adapter?', `<p>Remove <strong>${esc(id)}</strong> from ${esc(m.title)} for all clients. Files stay on disk.</p>
+        ${actions('Unload adapter','danger')}`, () => submit({action:'unload_lora', id:m.id, adapter:id}));
+    };
   }
+  update();
 }
 function showDetails(m) {
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
     ['Model ID', weight(m)], ['API endpoint', m.endpoint && `http://${m.endpoint.join(':')}/v1`],
+    ['LoRA', m.lora_rank ? `${m.lora_runtime ? 'Live loading' : 'Startup only'} · Rank ≤ ${m.lora_rank}` : 'Disabled'],
     ...(m.internal_url ? [['Open WebUI API', m.internal_url]] : []),
     ['Context', m.context && m.context.toLocaleString() + ' tokens'],
     ['Active requests', m.requests], ['Sleep mode', m.sleep_supported ? 'Available' : 'Unavailable']
@@ -349,6 +377,7 @@ function toggleMenu(button, m) {
   const menu = document.createElement('div');
   menu.className = 'menu';
   menu.innerHTML = `<button data-click="details">${icon('info',17)}Model details</button>
+    ${canSaveAdapter(m) ? `<button data-click="add-lora" ${state.job?'disabled':''}>${icon('plus',17)}Add LoRA adapter</button>` : ''}
     ${isServing(m) && webui() ? `<a href="${esc(chatURL(weight(m)))}" target="_blank" rel="noopener noreferrer">${icon('chat',17)}Open chat ${icon('external',14)}</a>` : ''}
     ${isServing(m) && m.internal_url && state.registration?.connected ? `<button data-click="register" ${state.job?'disabled':''}>${icon('plus',17)}Register in Open WebUI</button>` : ''}
     <button data-click="copy" data-copy="${esc(weight(m))}">${icon('copy',17)}Copy model ID</button>
@@ -438,6 +467,153 @@ async function configureLink(data) {
     if (!modal.open || !modal.contains(form)) toast(e.message, true);
   }
 }
+function adapterPicker(form, model = null, persistent = false) {
+  const host = form.querySelector('#adapters');
+  const addButton = form.querySelector('#add-adapter');
+  const base = () => model ? model.repo : form.elements.repo.value.trim();
+  const library = model && !model.lora_local ? Promise.resolve([]) :
+    request('adapters').then(result => result.adapters).catch(() => {
+      host.querySelector('.library-error').hidden = false;
+      return [];
+    });
+  const rows = new Map();
+  function addRow() {
+    const row = document.createElement('section');
+    row.className = 'adapter-editor';
+    row.innerHTML = `<div class="adapter-head"><strong>LoRA adapter</strong>
+      ${model ? '' : `<button type="button" class="icon" aria-label="Remove adapter">${icon('close',17)}</button>`}</div>
+      <label class="field">Source<select class="source"><option value="">Hugging Face repository</option></select></label>
+      <div class="repo-check"><label class="field">Public adapter ID<input placeholder="owner/adapter" autocomplete="off" required maxlength="193"></label>
+        <button type="button" class="secondary">Check</button></div>
+      <p class="hint adapter-meta" role="status">Check the repository to see its base model and rank.</p>
+      <label class="field">Served adapter ID<input class="adapter-name" placeholder="my-adapter" autocomplete="off" maxlength="96" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]*" required></label>
+      <label class="choice mismatch" hidden><input type="checkbox"><span>I've checked compatibility with this base model.</span></label>`;
+    host.append(row);
+    const source = row.querySelector('select');
+    const group = row.querySelector('.repo-check');
+    const repo = group.querySelector('input');
+    const check = group.querySelector('button');
+    const info = row.querySelector('.adapter-meta');
+    const name = row.querySelector('.adapter-name');
+    const mismatch = row.querySelector('.mismatch');
+    const confirm = mismatch.querySelector('input');
+    let adapter, typed = false;
+    const value = () => source.value || repo.value.trim();
+    const update = (item, error = '') => {
+      adapter = item;
+      const tooLarge = item && model && !persistent && item.rank > model.lora_rank;
+      const different = item && (!item.base || item.base.toLowerCase() !== base().toLowerCase());
+      mismatch.hidden = !(different && base() && !tooLarge);
+      confirm.required = !mismatch.hidden;
+      confirm.checked = false;
+      if (!typed) name.value = value().split('/').pop().replace(/[^a-zA-Z0-9_.-]/g,'-');
+      info.classList.toggle('warning', !!(error || tooLarge || different));
+      info.textContent = error || (item ? `Rank ${item.rank} · ${item.base || 'Unknown base model'}` +
+        (tooLarge ? ` · Server limit is ${model.lora_rank}.` : different && base() ? ' · Check base model.' : '')
+        : 'Check the repository to see its base model and rank.');
+      source.setCustomValidity(tooLarge ? 'Adapter rank exceeds the server limit.' : '');
+      repo.setCustomValidity(item ? '' : 'Check the repository before continuing.');
+    };
+    name.oninput = () => typed = true;
+    repo.oninput = () => update(null);
+    library.then(items => {
+      for (const item of items) source.add(new Option('Local · ' + item.source, item.source));
+      source.onchange = () => {
+        group.hidden = repo.disabled = !!source.value;
+        typed = false;
+        update(items.find(item => item.source === source.value));
+      };
+    });
+    check.onclick = async () => {
+      const id = value();
+      if (id.split('/').length !== 2) {
+        update(null, 'Enter a public adapter ID in owner/repository format.');
+        repo.focus();
+        return;
+      }
+      check.disabled = true;
+      info.textContent = 'Checking Hugging Face…';
+      try {
+        const item = await request('adapters/inspect', {source:id});
+        if (!source.value && id === value()) update(item);
+      } catch (e) {
+        if (!source.value && id === value()) update(null, e.message);
+      } finally { check.disabled = false; }
+    };
+    repo.onkeydown = e => {
+      if (e.key === 'Enter') { e.preventDefault(); check.click(); }
+    };
+    if (!model) row.querySelector('.icon').onclick = () => {
+      rows.delete(row);
+      row.remove();
+      addButton.hidden = false;
+    };
+    rows.set(row, {
+      recheck: () => update(adapter),
+      data: () => ({source:value(), name:name.value.trim(), confirmBase:confirm.checked})
+    });
+    update(null);
+    if (addButton) addButton.hidden = rows.size >= 8;
+    source.focus();
+  }
+  if (model) addRow();
+  else {
+    addButton.onclick = addRow;
+    form.elements.repo.addEventListener('input', () => rows.forEach(row => row.recheck()));
+  }
+  return () => Array.from(rows.values(), row => row.data());
+}
+
+const adapterFields = `<div id="adapters"><p class="hint warning library-error" hidden>Local library unavailable. Check the directory on the host.</p></div>`;
+
+function loadAdapter(m) {
+  popup('Load LoRA adapter', `<p>Load into <strong>${esc(m.title)}</strong> for all clients until restart. This server supports rank up to ${m.lora_rank}.</p>
+    ${adapterFields}
+    <p class="hint">Only load adapters you trust. ${m.lora_local ? '' : 'Local files require the shared library mounted at /adapters.'}</p>
+    ${actions('Load adapter')}`, () => submit({action:'load_lora', id:m.id, adapter:read()[0]}));
+  const read = adapterPicker(modal.querySelector('form'), m);
+}
+
+function addStartupAdapter(m) {
+  popup('Add LoRA adapter', `<p>Keep the current weights on <strong>${esc(m.title)}</strong> and add an adapter to its startup configuration.</p>
+    ${adapterFields}
+    <p class="hint">Only use trusted adapters. ${m.lora_local ? '' : 'Local files require the shared library mounted at /adapters.'}</p>
+    <p class="warning" role="alert"></p>
+    ${actions('Review changes')}`, async () => {
+    const adapter = read()[0];
+    const button = form.querySelector('[type=submit]');
+    const error = form.querySelector('[role=alert]');
+    button.disabled = true;
+    button.textContent = 'Checking…';
+    error.textContent = '';
+    try {
+      const confirmation = await request('adapters/preview', {id:m.id, adapter});
+      if (!modal.open || !modal.contains(form)) return;
+      const {restart, rank, rankLimit, count, keepEnvironment} = confirmation;
+      const busy = restart && modelById(m.id)?.requests !== 0;
+      popup(restart ? 'Restart ' + m.title + '?' : 'Update ' + m.title + '?',
+        `<p>Save the new adapter in Compose and recreate only <strong>${esc(m.name)}</strong>. Other containers keep running.</p>
+         <dl><div><dt>Source</dt><dd>${esc(adapter.source)}</dd></div>
+           <div><dt>Served ID</dt><dd>${esc(adapter.name)}</dd></div>
+           <div><dt>Rank</dt><dd>${rank} · Limit ${rankLimit}</dd></div>
+           <div><dt>Startup adapters</dt><dd>${count}</dd></div></dl>
+         <p class="warning">${restart ? 'This model will be unavailable while it reloads. New weights can increase memory use.' :
+           'This model will stay stopped. The adapter will load on the next start.'}</p>
+         <p class="hint">Mounted data stays in place. Files saved only inside this container will be lost.</p>
+         ${busy ? '<p class="warning">Restart requires zero active requests and available request metrics.</p>' : ''}
+         ${keepEnvironment ? '<p class="hint">Pending environment edits will stay in Compose. The container will keep its current settings.</p>' : ''}
+         ${actions(restart ? 'Save and restart' : 'Save and keep stopped')}`,
+        () => submit({action:'save_lora', id:m.id, adapter, confirmation}));
+    } catch (e) {
+      error.textContent = e.message;
+      button.disabled = false;
+      button.textContent = 'Review changes';
+    }
+  });
+  const form = modal.querySelector('form');
+  const read = adapterPicker(form, m, true);
+}
+
 async function add() {
   popup('Add model', '<p>Looking for local vLLM images…</p>');
   const {images} = await request('images');
@@ -455,6 +631,9 @@ async function add() {
       <label class="field">Host port<input type="number" name="port" value="${port}" min="1024" max="65535" required></label>
     </div>
     <label class="field">Context window (tokens)<input type="number" name="context" value="32768" min="128" max="2097152" required></label>
+    ${adapterFields}
+    <button type="button" class="secondary" id="add-adapter">${icon('plus',16)}Add LoRA adapter</button>
+    <p class="hint adapter-note">These adapters load at every start and can increase memory use. Only use sources you trust.</p>
     ${state.network ? `<label class="choice"><input name="network" type="checkbox" value="${esc(state.network)}" ${automatic ? 'checked' : ''}>
       <span>${automatic ? 'Register in Open WebUI on start' : 'Join the Open WebUI network'}<small>${esc(state.network)}</small></span></label>
       <label id="key-field" class="field" ${automatic ? '' : 'hidden'}>New vLLM API key${automatic ? ' (optional)' : ''}
@@ -465,10 +644,12 @@ async function add() {
     <p class="hint">For public safetensors models. The host port binds to 127.0.0.1. Existing Docker containers are detected automatically.</p>
     ${actions('Add model')}`, form => {
     const data = Object.fromEntries(form);
+    data.adapters = readAdapters();
     for (const k of ['port','budget','context']) data[k] = Number(data[k]);
     submit({action:'create',...data});
   });
   const inputs = modal.querySelector('form').elements;
+  const readAdapters = adapterPicker(modal.querySelector('form'));
   if (inputs.network) inputs.network.onchange = () => {
     $('#key-field').hidden = inputs.apiKey.disabled = !inputs.network.checked;
   };
@@ -507,6 +688,7 @@ document.addEventListener('click', async e => {
       case 'start': startModel(m); break;
       case 'switch': switchModel(m); break;
       case 'weights': weights(m); break;
+      case 'add-lora': addStartupAdapter(m); break;
       case 'add': await add(); break;
       case 'sleep':
         popup('Sleep ' + m.title + '?', `<p>Offload weights to CPU memory and discard the KV cache. On shared memory hardware, the weights still use system memory.</p>${actions('Sleep')}`,

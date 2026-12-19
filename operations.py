@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+import adapters
+import compose_lora
 import runtime
 from runtime import Model, Problem
 
@@ -94,6 +96,13 @@ class Operations:
                 f"{model.title} uses Docker auto-remove. Stopping it would delete the container."
             )
 
+    @staticmethod
+    def adapter_preview(data):
+        for model in runtime.discover()[0]:
+            if model.id == data.get("id"):
+                return compose_lora.Plan(model, data.get("adapter")).preview
+        raise Problem("The model is no longer available. Refresh and retry.")
+
     def run(self, data):
         action = data.get("action")
         connected = self.registration and self.registration.status()["connected"]
@@ -101,7 +110,17 @@ class Operations:
             self.progress("Creating a stopped container…")
             name = runtime.create(data, registration=bool(connected))
             return f"Added {name}. Start it to load the weights."
-        if action not in ("start", "stop", "switch", "sleep", "wake", "register"):
+        if action not in (
+            "start",
+            "stop",
+            "switch",
+            "sleep",
+            "wake",
+            "register",
+            "load_lora",
+            "unload_lora",
+            "save_lora",
+        ):
             raise Problem("Unknown action.")
         models = {m.id: m for m in runtime.discover()[0]}
         ids = data.get("release", [])
@@ -120,6 +139,18 @@ class Operations:
         ):
             raise Problem("The selected models changed. Review the switch and retry.")
         model = models[target]
+        if action == "save_lora":
+            self.check_idle(model)
+            self.progress(f"Checking {model.title} and the adapter…")
+            plan = compose_lora.Plan(model, data.get("adapter"))
+            result = plan.apply(self, data.get("confirmation"))
+            if connected and plan.running:
+                result = self.sync_webui(model, result, create=False)
+            return result
+        if action in ("load_lora", "unload_lora"):
+            self.progress(f"Updating adapters on {model.title}…")
+            result = adapters.change(model, data.get("adapter"), unload=action == "unload_lora")
+            return self.sync_webui(model, result, create=False) if connected else result
         if action == "register":
             if not connected or model.status != "serving":
                 raise Problem("Connect Open WebUI and start the model before registering it.")
@@ -155,11 +186,14 @@ class Operations:
                 raise Problem(f"{old.title} changed state. Review the switch and retry.")
             self.check_idle(old)
         result = self.activate(model, donors)
+        return self.sync_webui(model, result, create=model.managed) if connected else result
+
+    def sync_webui(self, model, result, *, create):
         # A provider error must not roll back a healthy container switch.
-        if connected and model.internal_url and model.key:
+        if model.internal_url and model.key:
             self.progress("Updating the Open WebUI model list…")
             try:
-                message = self.registration.register(model, create=model.managed)
+                message = self.registration.register(model, create=create)
                 if message:
                     result += " " + message
             except Problem as error:

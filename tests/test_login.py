@@ -60,10 +60,17 @@ class LoginTests(unittest.TestCase):
 
     def test_require_login(self):
         self.assertIn(b"login.js", self.api("/")[2])
-        for route in ("/app.js", "/api/state", "/api/images"):
+        for route in ("/app.js", "/api/state", "/api/images", "/api/adapters"):
             self.assertEqual(self.api(route)[0], 401)
-        for route in ("/api/action", "/api/cancel", "/api/registration"):
+        for route in (
+            "/api/action",
+            "/api/cancel",
+            "/api/registration",
+            "/api/adapters/inspect",
+            "/api/adapters/preview",
+        ):
             self.assertEqual(self.api(route, {})[0], 401)
+        self.ops.adapter_preview.assert_not_called()
         self.ops.submit.assert_not_called()
         self.ops.abort.assert_not_called()
         self.ops.registration.configure.assert_not_called()

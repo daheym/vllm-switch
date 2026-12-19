@@ -105,6 +105,7 @@ dd small { color: var(--muted); font-size: 13px; font-weight: 400 }
 .weight span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .weight:hover:enabled { background: #3a3a3e }
 .weight svg { color: #bdbdc3 }
+.card .add-lora { flex: none; min-height: 31px; padding: 0 8px; gap: 4px; font-size: 13px; border-radius: 8px }
 .card-bottom { margin-top: 17px; gap: 10px }
 .card-bottom > :is(button,a) { flex: 1; min-height: 41px; font-size: 13.5px; padding: 0 10px }
 .card-bottom .primary { border-radius: 11px }
@@ -157,6 +158,20 @@ dialog .icon { width: 30px; min-height: 30px }
 .field input, .field select { display: block; color: var(--text); width: 100%; min-height: 40px; border: 1px solid #47474a; border-radius: 10px; padding: 0 10px; background: #1d1d1e; margin-top: 6px; font-weight: 400; min-width: 0 }
 .pair { display: flex; gap: 12px }
 .pair .field { margin: 0; min-width: 0 }
+.adapter-editor { padding: 14px; margin: 14px 0; border-radius: 14px; background: #2b2b2e; border: 1px solid var(--edge) }
+.adapter-head, .adapter-tools, .repo-check { display: flex; align-items: center; gap: 8px }
+.adapter-head { justify-content: space-between; min-height: 24px }
+.adapter-head .icon { margin: -4px -6px }
+.repo-check { align-items: end }
+.repo-check .field { min-width: 0; margin: 0 }
+.repo-check .secondary { min-height: 40px }
+.adapter-editor .field { margin: 10px 0 }
+.adapter-editor .repo-check .field, .adapter-editor .field:has(.adapter-name), .adapter-editor .choice { margin-bottom: 0 }
+.adapter-editor .repo-check .field { margin-top: 0 }
+.adapter-editor .choice { padding: 9px; font-size: 13px }
+.adapter-tools { flex-wrap: wrap }
+.adapter-tools button, #add-adapter { font-size: 13px; padding-inline: 12px }
+form:not(:has(.adapter-editor)) .adapter-note { display: none }
 .log { list-style: none; padding: 0 }
 .log li { display: flex; gap: 12px; padding: 13px 0; border-bottom: 1px solid var(--edge); overflow-wrap: anywhere }
 .log li:last-child { border-bottom: 0 }

@@ -14,6 +14,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import adapters
 import auth
 import runtime
 from operations import Operations
@@ -113,6 +114,15 @@ class Dashboard(BaseHTTPRequestHandler):
                 if login and path == "/api/registration" and ops.registration:
                     ops.registration.configure(data)
                     return self.send(200, ops.registration.status())
+                if path == "/api/adapters/inspect":
+                    return self.send(200, adapters.resolve(data.get("source")).public())
+                if path == "/api/adapters/preview" or (
+                    path == "/api/action" and data.get("action") == "save_lora"
+                ):
+                    if not login:
+                        return self.send(403, {"error": "Compose changes require dashboard login."})
+                    if path == "/api/adapters/preview":
+                        return self.send(200, ops.adapter_preview(data))
                 if path == "/api/action":
                     return self.send(202, {"job": ops.submit(data)})
                 if path == "/api/cancel":
@@ -122,6 +132,8 @@ class Dashboard(BaseHTTPRequestHandler):
                 return self.send(200, {"login": bool(login), **ops.state(), **runtime.snapshot()})
             elif path == "/api/images":
                 return self.send(200, {"images": runtime.images()})
+            elif path == "/api/adapters":
+                return self.send(200, {"adapters": adapters.catalog()})
             elif path in ("/", "/style.css", "/app.js", "/icons.js", "/mark.svg", "/inter.woff2"):
                 return self.send(200, STATIC / ("index.html" if path == "/" else path[1:]))
             self.send(404, {"error": "Not found."})

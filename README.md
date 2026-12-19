@@ -42,6 +42,8 @@ Edit `~/.config/model-webui/service.env` on the Docker host. Put only service se
 | `PORT` | Dashboard port. Defaults to `3030`. |
 | `OPEN_WEBUI_CONTAINER` | Optional. Set the exact Docker container name to enable Open WebUI registration. |
 | `VLLM_CONTAINERS` | Optional. A comma-separated list of exact names restricts management to those containers, permits custom images and disables **Add model**. |
+| `VLLM_ADAPTERS_DIR` | Optional. Absolute path to a trusted directory of local LoRA adapters on the Docker host. |
+| `VLLM_COMPOSE_FILE` | Optional. Absolute path to one trusted Compose file. Allows signed-in administrators to add startup LoRAs to its model services. |
 
 ### 2. Start the service and sign in
 
@@ -68,10 +70,30 @@ The first start generates a self-signed certificate. Before entering credentials
 | **Stop** | Release memory and preserve the container and its settings. |
 | **Sleep / Wake** | Offload or restore weights on a server with [sleep mode](https://docs.vllm.ai/en/stable/features/sleep_mode/) enabled. |
 | **Weights** | Choose the base model or an advertised [LoRA adapter](https://docs.vllm.ai/en/stable/features/lora/) for new chats opened from this browser. |
+| **+ LoRA** | Review and save a startup adapter for an existing Compose model. |
 
 **Add model** creates a stopped container. Choose a local `vllm/vllm-openai` image tag, a public Hugging Face model ID, a context limit and a memory budget. First start downloads safetensors to the `model-webui-cache` Docker volume. New servers use all GPUs, 8 GiB of shared memory and a loopback host port. Switch leaves remote model code disabled. For gated models or custom arguments, create the container separately and let Switch discover it.
 
 **Weights** uses the IDs returned by `/v1/models`. It leaves existing chats and other API clients alone. To change the base checkpoint, switch containers. **Sleep** requires `--enable-sleep-mode` and a working `/is_sleeping` endpoint. Keep [vLLM development endpoints](https://docs.vllm.ai/en/stable/usage/security/) private. Switch never enables them.
+
+### Load LoRA adapters
+
+**Existing Compose model.** Click **+ LoRA** next to **Weights**, pick the source, give the adapter a unique served ID and select **Review changes**. Nothing is saved until you confirm. **Save and restart** updates the Compose command and recreates only the selected container. Switch requires zero active or queued requests and checks the advertised model IDs after restart. **Save and keep stopped** recreates a stopped container without starting it. In that case the adapter loads on the next start.
+
+To enable **+ LoRA**, set `VLLM_COMPOSE_FILE` in the [service settings](service.env.example), restart the dashboard and sign in. Use Docker Compose v2 with a single file owned by the service user, an explicit `container_name` and a YAML `command` list with one argument per line. Switch checks the service against the existing container and local image. Pending environment additions stay in the file if Compose can verify the current settings independently. Reconcile other differences before saving.
+
+Recreation changes the container ID and discards files stored only in its writable layer. Keep model data in mounts. Switch saves the previous file at `~/.config/model-webui/compose.previous.yaml` before each edit. This backup may contain secrets. If a running model fails to load, Switch attempts to restore its previous configuration and restart just that model. After a Docker timeout, check the container and backup before retrying.
+
+**New model.** Use **Add model → Add LoRA adapter**. You can configure up to eight startup adapters per model. The served IDs appear in **Weights** and can be used in Open WebUI or an API client.
+
+- **Local** — Set `VLLM_ADAPTERS_DIR` and restart the dashboard. Each folder should contain `adapter_config.json` and `adapter_model.safetensors`, either directly or under `vllm/`. For example, `<library>/code/vllm/adapter_config.json` appears under **Local · code**. Use regular files and directories. Existing containers need this library bind-mounted at `/adapters`. **Add model** mounts each selected folder read-only.
+- **Hugging Face** — Enter a public `owner/repository` and choose **Check**. The two files must be at the repository root. Switch reads public metadata. vLLM downloads the repository when it loads the adapter, so use trusted sources and allow for disk space. The repository can change between checks. Use a local copy for reproducible weights.
+
+Switch checks [PEFT LoRA metadata](https://huggingface.co/docs/peft/en/developer_guides/checkpoint) and sets the startup rank limit and adapter count. If the declared base differs or is missing, verify compatibility before confirming. The model architecture, target layers, quantization and vLLM build must also support the adapter. Larger ranks and more adapters can increase memory use.
+
+For temporary changes, open **Weights → Load adapter** on a serving container already configured with `--enable-lora` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`. For local files, bind the library at `/adapters` in that container. Select a live adapter to **Unload selected**. Both operations affect all clients. Switch checks for busy requests, verifies the result with vLLM and refreshes matching Open WebUI connections. Live changes expire when the model server restarts.
+
+Switch leaves live loading off when creating containers. [vLLM warns about runtime adapter endpoints](https://docs.vllm.ai/en/stable/usage/security/#dynamic-lora-loading). Enable them only on an isolated server where trusted administrators alone can reach them.
 
 ### Memory and recovery
 
@@ -113,10 +135,11 @@ Run the unit tests with Python and OpenSSL. They require no GPU or Docker daemon
 python3 -m unittest discover -s tests -v
 ```
 
-Optional browser tests use Python Playwright, Chromium and a local `node:22-bookworm-slim` image. They create disposable Docker containers and use no model weights. The second test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
+Optional browser tests use Python Playwright, Chromium and a local `node:22-bookworm-slim` image. They create disposable Docker containers and use no model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
 
 ```sh
 python3 tests/docker_smoke.py
+python3 tests/compose_smoke.py
 python3 tests/registration_smoke.py "$(docker inspect -f '{{.Image}}' open-webui)" --browser
 ```
 
