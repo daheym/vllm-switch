@@ -104,6 +104,13 @@ def browser_start(root, ops, key):
                     "Registered in Open WebUI", timeout=30000
                 )
                 expect(page.locator(".serving")).to_have_count(2)
+                page.get_by_role("button", name="Second options").click()
+                page.get_by_role("button", name="Rename model").click()
+                page.fill("[name=displayName]", "Second Test")
+                page.get_by_role("checkbox", name="Also update Open WebUI").check()
+                page.get_by_role("button", name="Save name").click()
+                expect(page.locator("#toast")).to_contain_text("Display name set to Second Test")
+                expect(page.get_by_role("heading", name="Second Test")).to_be_visible()
                 browser.close()
         finally:
             http.shutdown()
@@ -149,8 +156,16 @@ def exercise(root, server, models):
     assert after[CONFIGS]["0"] == before[CONFIGS]["0"]
     assert after[CONFIGS]["1"]["provider"] == "vllm"
     assert after[CONFIGS]["1"]["model_ids"] == []
-    visible = {m["id"] for m in api(ip, "/api/models", token)["data"]}
-    assert {"first", "first-adapter", "second", "second-adapter"} <= visible, visible
+    visible = {m["id"]: m["name"] for m in api(ip, "/api/models", token)["data"]}
+    assert visible["second"] == ("Second Test" if "--browser" in sys.argv else "Second")
+    assert {"first", "first-adapter", "second", "second-adapter"} <= visible.keys(), visible
+    # Create and then update a display name without changing the existing IDs,
+    # provider settings or adapter names.
+    for label in ("First Mini", "First Mini 4B"):
+        ops.run({"action": "rename", "id": models[0], "displayName": label, "openWebUI": True})
+        rows = {m["id"]: m["name"] for m in api(ip, "/api/models", key)["data"]}
+        assert rows["first"] == label and rows["first-adapter"] == "first-adapter"
+        assert after == client.config()
     # Test both a pre-existing Compose alias and a Switch-created provider.
     # Simulate opening Open WebUI while one provider is down, then using an
     # API-only client immediately after restart, without another model listing.

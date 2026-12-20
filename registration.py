@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 import runtime
 from runtime import Problem
@@ -90,6 +91,73 @@ class OpenWebUI:
         listing = self.request(MODELS_PATH)
         if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
             raise Problem("Open WebUI returned an unexpected model list.")
+        return listing["data"]
+
+    def rename(self, model, title, *, initial=False):
+        """Only change the name of the verified base model, never a preset or adapter."""
+        config = self.config()
+        matches = [
+            item
+            for item in self.refresh_models()
+            if isinstance(item, dict) and item.get("id") == model.alias
+        ]
+        item = matches[0] if len(matches) == 1 else {}
+        index = item.get("urlIdx")
+        if (
+            type(index) is not int
+            or not 0 <= index < len(config[URLS])
+            or config[URLS][index].rstrip("/").lower()
+            not in {url.lower() for url in model.internal_urls}
+            or config[KEYS][index] != model.key
+            or not config[CONFIGS].get(str(index), {}).get("enable", True)
+            or item.get("owned_by") != "openai"
+            or item.get("preset")
+        ):
+            raise Problem("Could not match this model to its active Open WebUI connection.")
+        if item.get("name") == title:
+            return
+        info = item.get("info") or {}
+        if not isinstance(info, dict) or info.get("base_model_id"):
+            raise Problem("Only a base model's display name can be changed.")
+        if info.get("id"):
+            if initial:
+                # Registration must never overwrite a previously customized model.
+                return
+            # The public listing strips prompts and images. Read the full editable
+            # record for updates and preserve the existing configuration and grants.
+            path = "/api/v1/models/model?id=" + quote(model.alias, safe="")
+            current = self.request(path)
+            if (
+                not isinstance(current, dict)
+                or current.get("write_access") is not True
+                or current.get("id") != model.alias
+                or current.get("base_model_id") is not None
+                or current.get("is_active") is not True
+                or current.get("version_id") != info.get("version_id")
+                or current.get("name") != item.get("name")
+                or not isinstance(current.get("meta"), dict)
+                or not isinstance(current.get("params"), dict)
+                or not isinstance(current.get("access_grants"), list)
+            ):
+                raise Problem("Could not verify the current Open WebUI model settings.")
+            body = {k: current[k] for k in ("id", "meta", "params", "access_grants")}
+            route = "/api/v1/models/model/update"
+        else:
+            # A new base-model entry has the provider's existing ID and no new grants.
+            body = {"id": model.alias, "meta": {}, "params": {}}
+            route = "/api/v1/models/create"
+        saved = self.request(route, {**body, "name": title})
+        if (
+            not isinstance(saved, dict)
+            or saved.get("id") != model.alias
+            or saved.get("name") != title
+        ):
+            raise Problem("Open WebUI did not confirm the new name. Check its model settings.")
+        if not any(
+            isinstance(row, dict) and row.get("id") == model.alias and row.get("name") == title
+            for row in self.refresh_models()
+        ):
+            raise Problem("Open WebUI saved the name but did not list it. Check its model settings.")
 
     def register(self, model, *, create=True):
         config = self.config()
@@ -144,7 +212,13 @@ class OpenWebUI:
             raise Problem(
                 "Open WebUI did not confirm the change. Check its connections before retrying."
             )
-        self.refresh_models()
+        if model.managed and model.title != model.alias:
+            try:
+                self.rename(model, model.title, initial=True)
+            except Problem as error:
+                raise Problem(f"Registered in Open WebUI. Display name not confirmed. {error}") from None
+        else:
+            self.refresh_models()
         return "Registered in Open WebUI. Model list refreshed."
 
 
@@ -187,14 +261,21 @@ class Registration:
                 json.dump({"id": ident, "network": network, "key": key}, file)
             os.replace(file.name, self.path)
 
+    def _client(self, model):
+        if not self.path.is_file():
+            raise Problem("Connect Open WebUI in Settings first.")
+        link = json.loads(self.path.read_text())
+        ident, network, address = self.target()
+        if ident != link["id"] or network != link["network"]:
+            raise Problem("The Open WebUI container changed. Reconnect in Settings.")
+        if not model.internal_url or not model.key or model.webui_network != network:
+            raise Problem("A shared Docker network and a vLLM key are required.")
+        return OpenWebUI(address, link["key"])
+
     def register(self, model, *, create=True):
         with self.lock:
-            if not self.path.is_file():
-                raise Problem("Connect Open WebUI in Settings first.")
-            link = json.loads(self.path.read_text())
-            ident, network, address = self.target()
-            if ident != link["id"] or network != link["network"]:
-                raise Problem("The Open WebUI container changed. Reconnect in Settings.")
-            if not model.internal_url or not model.key or model.webui_network != network:
-                raise Problem("A shared Docker network and a vLLM key are required.")
-            return OpenWebUI(address, link["key"]).register(model, create=create)
+            return self._client(model).register(model, create=create)
+
+    def rename(self, model, title):
+        with self.lock:
+            self._client(model).rename(model, title)

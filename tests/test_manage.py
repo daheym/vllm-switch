@@ -68,6 +68,50 @@ class ManagedTests(unittest.TestCase):
             self.addCleanup(ctx.stop)
         self.docker = self.slots["docker"]
 
+    def test_nemochonk_profile_validates_and_preserves_launch_options(self):
+        body = {
+            **self.edit,
+            "action": "create",
+            "repo": runtime.NEMOCHONK_REPO,
+            "profile": "nemochonk",
+            "name": "nano",
+            "budget": 65,
+            "context": 262144,
+            "port": 8003,
+        }
+        for change in ({"repo": "other/repo"}, {"profile": "--privileged"}, {"profile": []}):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                self.ops.run({**body, **change})
+        self.docker.assert_not_called()
+        self.ops.run(body)
+        args = self.docker.call_args.args
+        self.assertIn("model-webui.profile=nemochonk", args)
+        self.assertIn("HF_HUB_DOWNLOAD_TIMEOUT=120", args)
+        self.assertNotIn("--privileged", args)
+        self.assertNotIn("--trust-remote-code", args)
+        self.assertIn("--enable-auto-tool-choice", args)
+        for flag in (
+            "tokenizer-mode", "config-format", "load-format", "tool-call-parser", "reasoning-parser"
+        ):
+            self.assertEqual(runtime.option(args, "--" + flag), "mistral")
+        self.assertEqual(
+            json.loads(runtime.option(args, "--speculative-config")),
+            {"method": "mtp", "num_speculative_tokens": 3},
+        )
+        self.info["Config"]["Cmd"] = runtime.server_command(
+            body["repo"], "example", 0.65, 262144, "nemochonk"
+        )
+        self.info["Config"]["Labels"]["model-webui.profile"] = "nemochonk"
+        self.models[:] = [Model.from_docker(self.info)]
+        self.assertEqual(self.models[0].public()["profile"], "nemochonk")
+        self.docker.reset_mock()
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "repo": body["repo"], "budget": 65})
+        replacement = self.docker.call_args_list[1].args
+        self.assertIn("model-webui.profile=nemochonk", replacement)
+        self.assertEqual(runtime.option(replacement, "--max-model-len"), "128000")
+        self.assertEqual(runtime.option(replacement, "--load-format"), "mistral")
+
     def test_edit_preserves_identity_network_key_and_modules(self):
         folder = self.root / "demo" / "vllm"
         folder.mkdir(parents=True)

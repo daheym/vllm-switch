@@ -171,10 +171,19 @@ def address(container, port):
     return None
 
 
-def pretty(alias):
-    words = alias.split("/")[-1].replace("_", " ").replace("-", " ").split()
+def pretty(alias, repo=""):
+    """Keep the upstream spelling when Docker's slug lost punctuation or case."""
+    leaf = alias.split("/")[-1]
+    label = re.sub(r"^vllm[-_]+", "", leaf, flags=re.IGNORECASE) or leaf
+    upstream = repo.split("/")[-1]
+    for candidate in (upstream, re.sub(r"[-_]preview$", "", upstream, flags=re.IGNORECASE)):
+        if candidate and re.sub(r"[^a-z0-9]+", "-", candidate.lower()) == label.lower():
+            label = candidate
+            break
+    words = label.replace("_", " ").replace("-", " ").split()
     return " ".join(
-        w.upper() if re.fullmatch(r"\d+[bm]", w.lower()) else w[:1].upper() + w[1:] for w in words
+        w.upper() if re.fullmatch(r"a?\d+[bm]", w.lower()) else w[:1].upper() + w[1:]
+        for w in words
     )
 
 
@@ -201,6 +210,7 @@ class Model:
     webui_network: str | None = None
     api_network: str | None = None
     managed: bool = False
+    profile: str = "standard"
     started: str = ""
     restarts: int = 0
     lora_rank: int = 0
@@ -242,7 +252,7 @@ class Model:
         return cls(
             id=c["Id"],
             name=name,
-            title=pretty(alias),
+            title=pretty(alias, repo),
             image=cfg["Image"],
             repo=repo,
             alias=alias,
@@ -255,6 +265,7 @@ class Model:
             key=option(args, "--api-key", env.get("VLLM_API_KEY", "")),
             weights=[alias],
             managed=managed,
+            profile=labels.get("model-webui.profile", "standard") if managed else "standard",
             api_network=mode if managed and mode not in ("bridge", "default") else None,
             started=state.get("StartedAt", ""),
             restarts=c.get("RestartCount", 0),
@@ -279,7 +290,7 @@ class Model:
             return "lan"
         return "webui" if self.api_network else "local"
 
-    def public(self):
+    def public(self, display_names=None):
         # Explicit fields keep future server-only configuration out of the browser.
         result = {
             key: getattr(self, key)
@@ -301,6 +312,7 @@ class Model:
                 "started",
                 "internal_url",
                 "managed",
+                "profile",
                 "access",
                 "api_network",
                 "lora_rank",
@@ -312,6 +324,9 @@ class Model:
             )
         }
         result["has_key"] = bool(self.key)
+        result["default_title"] = self.title
+        result["display_name"] = (display_names or {}).get(self.name, "")
+        result["title"] = result["display_name"] or self.title
         return result
 
     @property
@@ -404,6 +419,7 @@ class Model:
 
 
 IMAGE = "vllm/vllm-openai"
+NEMOCHONK_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 WEBUI_IMAGE = "ghcr.io/open-webui/open-webui"
 LAN_NETWORKS = tuple(
     ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -460,12 +476,12 @@ def discover(probe=True):
     return sorted(models, key=lambda x: x.title.lower()), webui, network
 
 
-def snapshot():
+def snapshot(display_names=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
         gpu = pool.submit(hardware)
         models, webui, network = discover()
         return {
-            "models": [m.public() for m in models],
+            "models": [m.public(display_names) for m in models],
             "gpu": gpu.result(),
             "host": socket.gethostname(),
             "webui": webui,
@@ -476,8 +492,11 @@ def snapshot():
 
 def images():
     tags = docker("image", "ls", IMAGE, "--format", "{{.Repository}}:{{.Tag}}")
-    return sorted(
-        {tag for tag in tags.splitlines() if tag.startswith(IMAGE + ":") and "<" not in tag}
+    # Keep Docker's newest-first order so new models default to the newest local build.
+    return list(
+        dict.fromkeys(
+            tag for tag in tags.splitlines() if tag.startswith(IMAGE + ":") and "<" not in tag
+        )
     )
 
 
@@ -491,8 +510,8 @@ def validate_limits(budget, context):
         raise Problem("Use 1–100% memory and a context of 128–2,097,152 tokens.")
 
 
-def server_command(repo, name, budget, context):
-    return [
+def server_command(repo, name, budget, context, profile="standard"):
+    args = [
         repo,
         "--served-model-name",
         name,
@@ -500,8 +519,27 @@ def server_command(repo, name, budget, context):
         str(budget),
         "--max-model-len",
         str(context),
+    ]
+    if profile == "standard":
+        return [*args, "--load-format", "safetensors"]
+    if profile != "nemochonk" or repo.lower() != NEMOCHONK_REPO.lower():
+        raise Problem("Choose a launch profile that matches the model ID.")
+    # Mistral's consolidated checkpoint uses params.json, Tekken and a separate index.
+    return [
+        *args,
+        "--tokenizer-mode",
+        "mistral",
+        "--config-format",
+        "mistral",
         "--load-format",
-        "safetensors",
+        "mistral",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "mistral",
+        "--reasoning-parser",
+        "mistral",
+        "--speculative-config",
+        '{"method":"mtp","num_speculative_tokens":3}',
     ]
 
 
@@ -560,6 +598,8 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
             "Choose a lowercase container name with letters, digits, hyphens or underscores."
         )
     validate_limits(budget, context)
+    profile = data.get("profile", previous.profile if previous else "standard")
+    command = server_command(repo, name, budget / 100, context, profile)
     if type(port) is not int or not 1024 <= port <= 65535:
         raise Problem("Choose a host port between 1024 and 65535.")
     if image not in images():
@@ -579,6 +619,7 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
             raise Problem("The container name and served ID must stay the same.")
         if (
             previous.repo == repo
+            and previous.profile == profile
             and previous.image == image
             and previous.context == context
             and previous.budget == budget / 100
@@ -593,7 +634,9 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
         ):
             raise Problem("The local image tag changed. Restore it or choose another image.")
         args = info["Config"]["Cmd"]
-        original = server_command(previous.repo, name, previous.budget, previous.context)
+        original = server_command(
+            previous.repo, name, previous.budget, previous.context, previous.profile
+        )
         if args[: len(original)] != original:
             raise Problem("The existing command differs from Switch’s settings. Check Docker.")
         if set(info["NetworkSettings"]["Networks"]) != {previous.api_network or "bridge"}:
@@ -618,11 +661,21 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
         "model-webui-cache:/root/.cache/huggingface",
         "--label",
         "model-webui.created=true",
+        *(
+            [
+                "--label",
+                "model-webui.profile=nemochonk",
+                "--env",
+                "HF_HUB_DOWNLOAD_TIMEOUT=120",
+            ]
+            if profile == "nemochonk"
+            else []
+        ),
         *mounts,
         *(["--network", shared] if shared else []),
         *(["--env", "VLLM_API_KEY"] if key else []),
         image,
-        *server_command(repo, name, budget / 100, context),
+        *command,
         *modules,
     ]
     env = dict(os.environ, VLLM_API_KEY=key) if key else None

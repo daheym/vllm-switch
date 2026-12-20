@@ -170,7 +170,7 @@ function card(m, hue, group) {
         <button class="icon more" aria-label="${title} options" aria-expanded="false" data-click="more">${icon('dots',21)}</button>
       </div>
       <div class="card-title"><h2 title="${title}">${title}</h2>${grouped ? statusBadge(m) : ''}</div>
-      <div class="container">${icon('cube',15)}<span>${esc(m.name)}</span>${m.endpoint ? `<span>·</span><span>:${m.endpoint[1]}</span>` : ''}</div>
+      <div class="container">${icon('cube',15)}<span title="${esc(m.name)}">${esc(/^vllm[-_]/i.test(m.name) ? m.repo : m.name)}</span>${m.endpoint ? `<span>·</span><span>:${m.endpoint[1]}</span>` : ''}</div>
     </div>
     <div class="card-body">
       <dl>
@@ -478,9 +478,59 @@ function weights(m) {
   }
   update();
 }
+function renameModel(m) {
+  const canSync = isServing(m) && m.internal_url && m.has_key && m.listed &&
+    state.registration?.connected && m.weights.includes(m.alias);
+  popup('Rename model', `<label class="field">Display name
+      <input name="displayName" maxlength="96" autocomplete="off" placeholder="${esc(m.default_title)}"
+        value="${esc(m.title)}">
+    </label>
+    <p class="hint">Leave blank to use ${esc(m.default_title)}. This changes the name in Switch for all browsers without restarting the server.</p>
+    ${canSync ? `<label class="choice"><input type="checkbox" name="openWebUI">
+      <span>Also update Open WebUI<small>Change the display name of the base model for all users. Adapter names stay the same.</small></span></label>` :
+      m.internal_url && state.registration?.connected ? '<p class="hint">You can also update Open WebUI once the model is serving and registered.</p>' : ''}
+    <p>API clients keep using <strong>${esc(m.alias)}</strong>.</p>
+    ${actions('Save name')}`, fields => submit({
+      action:'rename', id:m.id, displayName:fields.get('displayName').trim(), openWebUI:fields.has('openWebUI')
+    }));
+  modal.querySelector('[name=displayName]').select();
+}
+
+// A single entry for an existing Pi provider. Never serialize the entire model.
+function piModelJSON(m) {
+  const id = weight(m);
+  const entry = {id, name:id === m.alias ? m.title : `${m.title} · ${id}`};
+  if (Number.isInteger(m.context) && m.context > 0) entry.contextWindow = m.context;
+  if (m.profile === 'nemochonk') {
+    entry.input = ['text', 'image'];
+    entry.reasoning = true;
+    // Mistral 5 accepts low, high and max. Pi hides levels mapped to null.
+    entry.thinkingLevelMap = {off:null, minimal:null, medium:null, max:'max'};
+  }
+  return JSON.stringify(entry, null, 2);
+}
+
+const piPreview = json => `<textarea class="pi-json" aria-label="Pi model JSON" readonly spellcheck="false">${esc(json)}</textarea>
+  <p class="hint">Paste this object into the models array of your Open WebUI provider in Pi’s models.json. Keep your existing API key.</p>`;
+
+async function copyPi(button) {
+  const json = button.dataset.copy;
+  try {
+    await navigator.clipboard.writeText(json);
+    if (modal.open) button.innerHTML = icon('check', 16) + 'Copied';
+    else toast('Pi model copied. Paste into your Open WebUI provider’s models array.');
+  } catch {
+    popup('Copy Pi JSON', `<p>Clipboard access is unavailable. Copy the selected JSON manually.</p>
+      ${piPreview(json)}<div class="actions"><button type="button" class="secondary" data-click="close">Done</button></div>`);
+    modal.querySelector('.pi-json').select();
+  }
+}
+
 function showDetails(m) {
+  const pi = piModelJSON(m);
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
+    ...(m.profile === 'nemochonk' ? [['Launch profile', 'Mistral · NemoChonk Nano']] : []),
     ['Model ID', weight(m)],
     ...(m.access ? [['API access', accessLabels[m.access]]] : []),
     ['API endpoint', m.endpoint && `http://${m.endpoint.join(':')}/v1`],
@@ -492,6 +542,10 @@ function showDetails(m) {
   popup(m.title, `<dl>${info.map(([key,val]) => `<div><dt>${key}</dt>
     <dd>${esc(val ?? '—')}${['API endpoint','Open WebUI API','Model ID'].includes(key) && val ?
     `<button class="icon" type="button" aria-label="Copy ${key}" data-click="copy" data-copy="${esc(val)}">${icon('copy',15)}</button>` : ''}</dd></div>`).join('')}</dl>
+    <details class="pi-config"><summary>Pi models.json</summary>
+      ${piPreview(pi)}
+      <button type="button" class="secondary" data-click="copy-pi" data-copy="${esc(pi)}">${icon('copy',16)}Copy Pi JSON</button>
+    </details>
     <p class="hint">The memory budget is set by vLLM’s GPU memory utilization flag. Actual usage varies.</p>
     ${!canManage(m) && !m.ephemeral ? '<p class="hint">To edit or delete this model, use its original Docker or Compose configuration.</p>' : ''}
     ${m.ephemeral ? '<p class="warning">Auto-remove is enabled. Stop is disabled to keep the container.</p>' : ''}
@@ -506,12 +560,14 @@ function toggleMenu(button, m) {
   menu.className = 'menu';
   const disabled = !isStopped(m) || state.job || pending || offline ? 'disabled' : '';
   menu.innerHTML = `<button data-click="details">${icon('info',17)}Model details</button>
+    ${m.default_title ? `<button data-click="rename" ${state.job || pending || offline ? 'disabled' : ''}>${icon('edit',17)}Rename model</button>` : ''}
     ${canManage(m) ? `<button data-click="edit" ${disabled}>${icon('edit',17)}Edit model</button>` : ''}
     <button data-click="family">${icon('layers',17)}Model family</button>
     ${canSaveAdapter(m) ? `<button data-click="add-lora" ${state.job?'disabled':''}>${icon('plus',17)}Add LoRA adapter</button>` : ''}
     ${isServing(m) && webui() ? `<a href="${esc(chatURL(weight(m)))}" target="_blank" rel="noopener noreferrer">${icon('chat',17)}Open chat ${icon('external',14)}</a>` : ''}
     ${isServing(m) && m.internal_url && state.registration?.connected ? `<button data-click="register" ${state.job?'disabled':''}>${icon('plus',17)}Register in Open WebUI</button>` : ''}
     <button data-click="copy" data-copy="${esc(weight(m))}">${icon('copy',17)}Copy model ID</button>
+    <button data-click="copy-pi" data-copy="${esc(piModelJSON(m))}">${icon('code',17)}Copy Pi JSON</button>
     ${isServing(m) && m.sleep_supported ? `<button data-click="sleep" ${state.job?'disabled':''}>${icon('moon',17)}Sleep</button>` : ''}
     ${canManage(m) ? `<button data-click="delete" ${disabled}>${icon('trash',17)}Delete model</button>
       ${!isStopped(m) ? '<span class="menu-note">Stop this model to edit or delete it.</span>' : ''}` : ''}`;
@@ -542,6 +598,9 @@ function settings() {
     <label class="field">Open WebUI URL
     <input type="url" name="url" placeholder="${esc(state?.webui || 'http://localhost:3000')}" value="${esc(storage.read('webui'))}">
     <span class="hint">For chat links only. Leave blank to use the detected URL.</span></label>
+    ${state?.compose_file ? `<label class="field">Trusted Compose file
+      <input readonly value="${esc(state.compose_file)}">
+      <span class="hint">Set on the host with VLLM_COMPOSE_FILE. Add model creates standalone containers and leaves this file unchanged.</span></label>` : ''}
     <label class="field">Refresh status<select name="interval">
       ${[5, 10, 30, 0].map(n => `<option value="${n}" ${n === Number(storage.read('interval') ?? 5) ? 'selected':''}>${n ? 'Every '+n+' seconds' : 'Manually'}</option>`).join('')}
     </select></label>
@@ -847,6 +906,52 @@ function setupAccess(form, model) {
   };
 }
 
+const launchProfile = `<label class="field">Launch profile<select name="profile">
+  <option value="standard">Standard · Safetensors</option>
+  <option value="nemochonk">Mistral · NemoChonk Nano (GB10)</option>
+</select></label>
+<p class="hint profile-note" hidden>Requires a vLLM build with Mistral 5 support. Includes tool calling, reasoning and MTP. Start this model alone the first time. The weights take about 63 GB.</p>`;
+
+function setupProfile(form, nemoRepo, model) {
+  const {profile, repo, budget, context} = form.elements;
+  const name = form.elements.namedItem('name');
+  const note = form.querySelector('.profile-note');
+  let customName = false;
+  if (name) name.oninput = () => customName = true;
+  profile.value = model?.profile || 'standard';
+  const matches = () => repo.value.trim().toLowerCase() === nemoRepo.toLowerCase();
+  const update = () => {
+    const nemo = profile.value === 'nemochonk';
+    note.hidden = !nemo;
+    if (name && !customName) {
+      const base = repo.value.trim().split('/').pop().toLowerCase().replace(/[^a-z0-9]+/g,'-');
+      name.value = nemo ? 'vllm-nemochonk-nano-95b-a7b' : base ? ('vllm-' + base).slice(0,63) : '';
+    }
+  };
+  function applyProfile() {
+    const nemo = profile.value === 'nemochonk';
+    budget.value = nemo ? 65 : budget.defaultValue;
+    context.value = nemo ? 262144 : context.defaultValue;
+    update();
+  }
+  profile.querySelector('[value=nemochonk]').disabled = repo.readOnly && !matches();
+  profile.oninput = () => {
+    if (profile.value === 'nemochonk' && !matches()) {
+      repo.value = nemoRepo;
+      repo.dispatchEvent(new Event('input', {bubbles:true}));
+    }
+    applyProfile();
+  };
+  repo.oninput = () => {
+    const next = matches() ? 'nemochonk' : 'standard';
+    if (profile.value !== next) {
+      profile.value = next;
+      applyProfile();
+    } else update();
+  };
+  update();
+}
+
 function modelSettings(images, port, model) {
   const compose = !!model?.compose_service;
   const percentage = model ? Math.round(model.budget * 100) || '' : 30;
@@ -862,8 +967,9 @@ function modelSettings(images, port, model) {
     ${compose ? '' : apiFields(model)}`;
 }
 
-function trackSettings(form, model) {
+function trackSettings(form, model, nemoRepo) {
   const {budget:input, port} = form.elements;
+  if (form.elements.profile) setupProfile(form, nemoRepo, model);
   const hint = form.querySelector('.budget-hint strong');
   const updateAccess = setupAccess(form, model);
   const update = () => {
@@ -875,10 +981,11 @@ function trackSettings(form, model) {
       port.setCustomValidity(taken ? 'This port belongs to another model.' : '');
     }
     if (model) {
-      const {image, repo, context} = form.elements;
+      const {image, repo, context, profile} = form.elements;
       form.querySelector('[type=submit]').disabled = !accessChanged &&
         input.valueAsNumber === Math.round(model.budget * 100) && context.valueAsNumber === model.context &&
         (!port || port.valueAsNumber === model.endpoint?.[1]) &&
+        (!profile || profile.value === (model.profile || 'standard')) &&
         (!image || image.value === model.image) && (!repo || repo.value.trim() === model.repo);
     }
   };
@@ -895,16 +1002,16 @@ function readSettings(form) {
 
 async function editModel(m) {
   const compose = !!m.compose_service;
-  let images = [];
+  let images = [], nemochonk;
   if (!compose) {
     popup('Edit model', '<p>Looking for local vLLM images…</p>');
     const loading = modal.querySelector('form');
-    images = (await request('images')).images;
+    ({images, nemochonk} = await request('images'));
     if (!modal.open || !modal.contains(loading)) return;
     if (!images.includes(m.image)) images.unshift(m.image);
   }
   popup('Edit model', `<p><strong>${esc(m.name)}</strong>${compose ? ` · ${esc(m.repo)}` : ''}</p>
-    ${compose ? '' : `<label class="field">Hugging Face model ID
+    ${compose ? '' : `${launchProfile}<label class="field">Hugging Face model ID
       <input name="repo" required maxlength="193" value="${esc(m.repo)}" autocomplete="off" ${m.lora_rank ? 'readonly' : ''}>
       ${m.lora_rank ? '<span class="hint">Startup adapters require the original base model.</span>' : ''}</label>`}
     ${modelSettings(images, m.endpoint?.[1] ?? '', m)}
@@ -933,7 +1040,7 @@ async function editModel(m) {
     }
   });
   const form = modal.querySelector('form');
-  trackSettings(form, m);
+  trackSettings(form, m, nemochonk);
   form.elements.budget.focus();
 }
 
@@ -965,13 +1072,17 @@ async function deleteModel(m) {
 
 async function add() {
   popup('Add model', '<p>Looking for local vLLM images…</p>');
-  const {images} = await request('images');
+  const {images, nemochonk} = await request('images');
   if (!modal.open || $('#modal-title').textContent !== 'Add model') return;
   if (!images.length) return popup('Add model', '<p>No local vllm/vllm-openai images found. Install a tagged image in Docker to create a container.</p>');
   let port = 8000;
   while (state.models.some(m => m.endpoint?.[1] === port)) port++;
   popup('Add model', `<p>Create a stopped vLLM container. Weights download on first start.</p>
+    ${launchProfile}
     <label class="field">Hugging Face model ID<input name="repo" required maxlength="193" placeholder="owner/model" autocomplete="off"></label>
+    <label class="field">Display name
+      <input name="displayName" maxlength="96" autocomplete="off" placeholder="Automatic">
+      <span class="hint">Optional. Switch uses this name when adding a new model to Open WebUI.</span></label>
     <label class="field">Container name<input name="name" required maxlength="63" pattern="[a-z0-9][a-z0-9_\\-]*" placeholder="vllm-model"></label>
     ${modelSettings(images, port)}
     ${adapterFields}
@@ -982,14 +1093,9 @@ async function add() {
     ${actions('Add model')}`, form => {
     submit({action:'create', ...readSettings(form), adapters:readAdapters()});
   });
-  trackSettings(modal.querySelector('form'));
+  trackSettings(modal.querySelector('form'), null, nemochonk);
   const inputs = modal.querySelector('form').elements;
   const readAdapters = adapterPicker(modal.querySelector('form'));
-  let typed = false;
-  inputs.namedItem('name').oninput = () => typed = true;
-  inputs.repo.oninput = e => {
-    if (!typed) inputs.namedItem('name').value = ('vllm-' + e.target.value.split('/').pop().toLowerCase().replace(/[^a-z0-9]+/g,'-')).slice(0,63);
-  };
   inputs.repo.focus();
 }
 
@@ -1018,6 +1124,7 @@ document.addEventListener('click', async e => {
       case 'details': showDetails(m); break;
       case 'variants': variants(m); break;
       case 'family': editFamily(m); break;
+      case 'rename': renameModel(m); break;
       case 'edit': await editModel(m); break;
       case 'delete': await deleteModel(m); break;
       case 'stop': stopModel(m); break;
@@ -1030,6 +1137,7 @@ document.addEventListener('click', async e => {
         popup('Sleep ' + m.title + '?', `<p>Offload weights to CPU memory and discard the KV cache. On shared memory hardware, the weights still use system memory.</p>${actions('Sleep')}`,
           () => submit({action:'sleep', id:m.id}));
         break;
+      case 'copy-pi': await copyPi(btn); break;
       case 'copy':
         await navigator.clipboard.writeText(btn.dataset.copy);
         if (modal.open) btn.innerHTML = icon('check',15);

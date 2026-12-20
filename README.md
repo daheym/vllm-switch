@@ -74,9 +74,31 @@ The first start generates a self-signed certificate. Before entering credentials
 | **Weights** | Choose the base model or an advertised [LoRA adapter](https://docs.vllm.ai/en/stable/features/lora/) for new chats opened from this browser. |
 | **+ LoRA** | Review and save a startup adapter for an existing Compose model. |
 
-**Add model** creates a stopped container. Choose a local `vllm/vllm-openai` image tag, a public Hugging Face model ID, a context limit, a memory budget and API access. First start downloads safetensors to the `model-webui-cache` Docker volume. New servers use all GPUs and 8 GiB of shared memory. Switch leaves remote model code disabled. For gated models or custom arguments, create the container separately and let Switch discover it.
+**Add model** creates a stopped, standalone Docker container and leaves Compose unchanged. Signed-in administrators can see the trusted Compose path in **Settings**. Choose a local `vllm/vllm-openai` image tag, a public Hugging Face model ID, a context limit, a memory budget and API access. First start downloads safetensors to the `model-webui-cache` Docker volume. New servers use all GPUs and 8 GiB of shared memory. Switch leaves remote model code disabled. For gated models or custom arguments, create the container separately and let Switch discover it.
 
 **Weights** uses the IDs returned by `/v1/models`. It leaves existing chats and other API clients alone. To change the base checkpoint, switch containers. **Sleep** requires `--enable-sleep-mode` and a working `/is_sleeping` endpoint. Keep [vLLM development endpoints](https://docs.vllm.ai/en/stable/usage/security/) private. Switch never enables them.
+
+### Choose a display name
+
+Set **Display name** in **Add model** or open **⋯ → Rename model** on an existing card. You can rename a running model without restarting it. Leave the field blank to restore its automatic name. Switch omits a leading `vllm-` and uses the repository spelling where possible, so `vllm-qwen3-5-4b` becomes **Qwen3.5 4B**.
+
+Switch saves names for all dashboard users in `.data/display-names.json`. The Docker name, API model ID, LoRA adapter IDs and connections stay unchanged. **Model details** shows the Docker name and **Copy model ID** copies the exact ID for API clients.
+
+When Switch registers a new connection for a Switch-managed model, it uses the display name for the base model and preserves any existing Open WebUI customization. For a registered, serving model, check **Also update Open WebUI** in the rename dialog to update the base model's name for all users. Existing access permissions and adapter names stay in place.
+
+### Copy a model to Pi
+
+If Pi already connects to Open WebUI, select the desired variant and **Weights**, then use **⋯ → Copy Pi JSON**. Paste the object into the existing provider's `models` array in [Pi's `models.json`](https://docs.pi.dev/latest/models). On Windows the default path is `%USERPROFILE%\.pi\agent\models.json`. Separate entries with commas, or replace the entry with the same ID. Open `/model` in Pi to reload the file.
+
+**Model details → Pi models.json** previews the entry. It includes the selected API ID, a friendly name and the context window when known. The NemoChonk profile also declares image input and the [supported reasoning levels](https://recipes.vllm.ai/mistralai/NemoChonk-Nano-95B-A7B-Preview). The export leaves the provider URL and credentials in your existing Pi configuration. If clipboard access is blocked, copy the selected text manually.
+
+### Launch profiles
+
+**Standard · Safetensors** keeps the standard vLLM arguments. Images appear newest first. Tag a known working engine build separately before updating a moving tag such as `nightly`. Switch uses the selected local image and never pulls one on its own.
+
+**Mistral · NemoChonk Nano (GB10)** fills in `mistralai/NemoChonk-Nano-95B-A7B-Preview`, a 65% memory budget and 262,144 tokens. Pasting that model ID also selects the profile. Choose a build with [Mistral 5 support](https://github.com/vllm-project/vllm/pull/75326). The profile uses Mistral's tokenizer, configuration, checkpoint loader, tool and reasoning parsers, and three speculative tokens per step following the [DGX Spark recipe](https://github.com/vllm-project/vllm/blob/main/recipes/models/mistralai/NemoChonk-Nano-95B-A7B-Preview.yaml).
+
+Start NemoChonk on its own first. The [checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/main) takes about 63 GB on disk. Switch allows two hours for startup with this profile and 15 minutes by default for other models. The `--startup-timeout` option overrides both in seconds.
 
 ### Choose API access
 
@@ -141,7 +163,7 @@ Switch runs one operation at a time. It protects auto-remove containers and chec
 
 ## Connect Open WebUI
 
-Registration is optional. It requires the authenticated LAN service, `OPEN_WEBUI_CONTAINER` and a running Open WebUI container on a user-defined Docker network. Switch contacts that container on port 8080. **Settings → Open WebUI URL** controls chat links in the browser only.
+Registration is optional. It requires the authenticated LAN service, `OPEN_WEBUI_CONTAINER` and a running Open WebUI container on a user-defined Docker network. Switch contacts that container on port 8080. **Settings → Open WebUI URL** controls chat links in the browser only. To sync display names with a restricted admin key, also allow GET `/api/v1/models/model`, POST `/api/v1/models/create` and POST `/api/v1/models/model/update`.
 
 1. In Open WebUI, obtain an administrator [API key](https://docs.openwebui.com/reference/api/). If endpoint restrictions are enabled, allow GET `/openai/config`, GET `/api/models`, POST `/openai/verify` and POST `/openai/config/update`.
 2. In Switch, open **Settings → Open WebUI registration → Connect**. Enter the key. Connecting checks access and leaves existing providers unchanged.

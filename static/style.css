@@ -100,7 +100,8 @@ h1 { margin-right: auto; font-size: 32px; font-weight: 640; letter-spacing: -.05
 .card-title .status { flex-shrink: 0 }
 .card h2 { font-size: 24px; font-weight: 610; line-height: 1.3; letter-spacing: -.04em; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; text-shadow: 0 1px 5px #1f1f2077 }
 .container { display: flex; gap: 7px; align-items: center; color: var(--sub); font-size: 13px; margin-top: 6px; font-family: var(--mono); letter-spacing: -.025em }
-.container span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.container > :not(:first-of-type), .container svg { flex-shrink: 0 }
+.container span:first-of-type { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .container svg { color: var(--muted) }
 .card-body { padding: 14px 24px 23px }
 dl > div { display: flex; justify-content: space-between; align-items: center; min-height: 40px; gap: 10px }
@@ -138,6 +139,11 @@ footer .dot { width: 6px; height: 6px }
 .menu [data-click=delete]:hover:enabled { background: #482e2b }
 .menu .menu-note { display: block; min-height: 0; padding-block: 6px; font-size: 12px; color: var(--sub) }
 .menu:has([data-click=delete]) { max-height: min(390px, 80dvh); overflow-y: auto }
+.pi-config { border-block: 1px solid var(--edge); padding-block: 12px; margin-block: 10px 14px }
+.pi-config summary { cursor: pointer; font-size: 13.5px; font-weight: 500 }
+.pi-config button { margin-top: 12px }
+.pi-json { display: block; width: 100%; height: 12em; resize: vertical; margin-block: 12px 8px; padding: 12px; background: var(--bg); color: var(--mint); border: 1px solid var(--edge); border-radius: 10px; font: 12px/1.5 var(--mono) }
+.pi-json:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px }
 .budget-hint strong { color: var(--mint); font-variant-numeric: tabular-nums }
 .field:has([name=confirmName]) { overflow-wrap: anywhere }
 .field [name=confirmName] { font-family: var(--mono) }

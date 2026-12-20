@@ -16,8 +16,14 @@ from runtime import Model, Problem
 logger = logging.getLogger(__name__)
 
 
+def display_name(value):
+    if not isinstance(value, str) or len(value) > 96 or not value.isprintable():
+        raise Problem("Use up to 96 printable characters for the display name.")
+    return value.strip()
+
+
 class Operations:
-    def __init__(self, path: Path, startup_timeout=900, registration=None):
+    def __init__(self, path: Path, startup_timeout=None, registration=None):
         self.path = path
         self.registration = registration
         self.lan_ip = None
@@ -25,10 +31,42 @@ class Operations:
         self.lock = threading.Lock()
         self.cancel = threading.Event()
         self.job = None
+        self.names_path = path.with_name("display-names.json")
+        try:
+            self.names = json.loads(self.names_path.read_text())
+            if not isinstance(self.names, dict) or not all(
+                isinstance(v, str) for v in self.names.values()
+            ):
+                raise ValueError()
+        except FileNotFoundError:
+            self.names = {}
+        except (OSError, ValueError):
+            logger.warning("Could not read display names. Preserving the existing file.")
+            self.names = None
         try:
             self.history = json.loads(path.read_text())[:100]
         except (OSError, ValueError):
             self.history = []
+
+    def save_name(self, name, title):
+        # Container names survive both standalone and Compose recreations.
+        if self.names is None:
+            if title:
+                raise Problem("Check display-names.json on the dashboard host.")
+            return
+        if self.names.get(name, "") == title:
+            return
+        updated = self.names.copy()
+        if title:
+            updated[name] = title
+        else:
+            updated.pop(name, None)
+        try:
+            self.names_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            compose_lora.replace(self.names_path, json.dumps(updated))
+        except OSError:
+            raise Problem("Could not save display names on the dashboard host.") from None
+        self.names = updated
 
     def state(self):
         with self.lock:
@@ -118,10 +156,16 @@ class Operations:
         action = data.get("action")
         connected = self.registration and self.registration.status()["connected"]
         if action == "create":
+            title = display_name(data.get("displayName", ""))
             self.progress("Creating a stopped container…")
             name = runtime.create(data, registration=bool(connected), lan_ip=self.lan_ip)
+            try:
+                self.save_name(name, title)
+            except Problem as error:
+                raise Problem(f"Added {name}. {error}") from None
             return f"Added {name}. Start it to load the weights."
         if action not in (
+            "rename",
             "edit",
             "delete",
             "edit_compose",
@@ -154,11 +198,27 @@ class Operations:
         ):
             raise Problem("The selected models changed. Review the switch and retry.")
         model = models[target]
+        if action == "rename":
+            title = display_name(data.get("displayName"))
+            label = title or model.title
+            if data.get("openWebUI") is True:
+                if not connected or model.status != "serving" or model.alias not in model.weights:
+                    raise Problem("Start the model and connect Open WebUI before updating its name.")
+                self.progress("Updating the base model name in Open WebUI…")
+                self.registration.rename(model, label)
+            self.save_name(model.name, title)
+            return f"Display name set to {label}."
+        for item in models.values():
+            if item.name in (self.names or {}):
+                item.title = self.names[item.name]
         if action in ("delete", "delete_compose") and data.get("confirmName") != model.name:
             raise Problem("Confirm the exact container name before deleting it.")
         if action in ("edit_compose", "delete_compose"):
             self.progress(f"Checking {model.title} in Compose…")
-            return compose_lora.ModelPlan(model, data).apply(self, data.get("confirmation"))
+            message = compose_lora.ModelPlan(model, data).apply(self, data.get("confirmation"))
+            if action == "delete_compose":
+                self.save_name(model.name, "")
+            return message
         if action == "edit":
             self.progress(f"Updating {model.title}…")
             runtime.create(
@@ -172,6 +232,7 @@ class Operations:
             self.progress(f"Deleting {model.title}…")
             runtime.check_managed(model)
             runtime.docker("rm", model.id, timeout=30)
+            self.save_name(model.name, "")
             return f"Deleted {model.name}. Cached weights and mounted files kept."
         if action == "save_lora":
             self.check_idle(model)
@@ -294,7 +355,11 @@ class Operations:
 
     def wait_ready(self, model, cancelable=True):
         self.progress(f"Loading {model.title}…", cancelable and not model.ephemeral)
-        deadline = time.monotonic() + self.timeout
+        timeout = self.timeout
+        if timeout is None:
+            # The first NemoChonk start downloads about 63 GB before compiling kernels.
+            timeout = 7200 if model.profile == "nemochonk" else 900
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             current = read_one(model.id)
             if current.status in ("serving", "running"):

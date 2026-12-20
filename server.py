@@ -132,9 +132,20 @@ class Dashboard(BaseHTTPRequestHandler):
                     ops.abort(data.get("id"))
                     return self.send(200, {})
             elif path == "/api/state":
-                return self.send(200, {"login": bool(login), **ops.state(), **runtime.snapshot()})
+                return self.send(
+                    200,
+                    {
+                        "login": bool(login),
+                        "compose_file": os.environ.get("VLLM_COMPOSE_FILE") if login else None,
+                        **ops.state(),
+                        **runtime.snapshot(ops.names),
+                    },
+                )
             elif path == "/api/images":
-                return self.send(200, {"images": runtime.images()})
+                return self.send(
+                    200,
+                    {"images": runtime.images(), "nemochonk": runtime.NEMOCHONK_REPO},
+                )
             elif path == "/api/adapters":
                 return self.send(200, {"adapters": adapters.catalog()})
             elif path in ("/", "/style.css", "/app.js", "/icons.js", "/mark.svg", "/inter.woff2"):
@@ -208,7 +219,9 @@ def main():
         help="Replace the password with a one-use setup code and exit",
     )
     parser.add_argument(
-        "--startup-timeout", type=int, default=900, help="vLLM startup timeout in seconds"
+        "--startup-timeout",
+        type=int,
+        help="Override the profile's startup timeout in seconds",
     )
     args = parser.parse_args()
     credentials = auth.CONFIG / "login.json"

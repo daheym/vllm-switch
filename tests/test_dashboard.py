@@ -41,6 +41,22 @@ def fixture(ident="abc", status="running", ephemeral=False):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_titles_restore_upstream_spelling_and_leave_api_ids_alone(self):
+        examples = (
+            ("vllm-qwen3-5-4b", "Qwen/Qwen3.5-4B", "Qwen3.5 4B"),
+            ("vllm-nemochonk-nano-95b-a7b", runtime.NEMOCHONK_REPO, "NemoChonk Nano 95B A7B"),
+            ("VLLM_demo", "org/unrelated", "Demo"),
+            ("custom-id", "org/model", "Custom Id"),
+        )
+        for alias, repo, title in examples:
+            self.assertEqual(runtime.pretty(alias, repo), title)
+        m = fixture()
+        public = m.public({m.name: "My model"})
+        self.assertEqual(public["default_title"], "Example 35B")
+        self.assertEqual(public["title"], "My model")
+        self.assertEqual(public["alias"], "example-35b")
+        self.assertEqual(public["weights"], ["example-35b"])
+
     def test_inventory_and_metrics(self):
         model = fixture()
         replies = {
@@ -155,6 +171,25 @@ class ActionTests(unittest.TestCase):
             ]:
                 with self.subTest(update=update), self.assertRaises(Problem):
                     self.ops.run({**self.payload, **update})
+            docker.assert_not_called()
+
+    def test_rename_is_durable_without_touching_a_running_container(self):
+        data = {"action": "rename", "id": "old", "displayName": "  My 35B  "}
+        self.old.requests = 2
+        self.old.compose_service = "existing"
+        with patch("runtime.docker") as docker:
+            self.ops.run(data)
+            saved = Operations(self.ops.path)
+            self.assertEqual(saved.names, {self.old.name: "My 35B"})
+            self.assertEqual(saved.names_path.stat().st_mode & 0o777, 0o600)
+            for value in (None, False, [], "a" * 97, "one\ntwo"):
+                with self.subTest(value=value), self.assertRaises(Problem):
+                    self.ops.run({**data, "displayName": value})
+            with self.assertRaises(Problem):
+                self.ops.run({**data, "openWebUI": True, "displayName": "Offline"})
+            self.assertEqual(self.ops.names, saved.names)
+            self.ops.run({**data, "displayName": " "})
+            self.assertEqual(Operations(self.ops.path).names, {})
             docker.assert_not_called()
 
     def test_busy_or_auto_remove_never_stopped(self):

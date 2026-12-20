@@ -1,5 +1,6 @@
 // Small, single-stroke interface glyphs on a 24 px grid.
 const paths = {
+  code: '<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>',
   external: '<path d="M6 18 18 6M6.5 6H18v11.5"/>',
   history: '<path d="M3 11a9 9 0 1 1 2.5 7.2M3 4.5V11h6M12 7v5l3 2"/>',
   settings: '<path d="m9.3 4.1.5-2h4.4l.5 2 2.2 1.3 2-.6L21.2 9l-1.6 1.5v3L21.2 15l-2.3 4.2-2-.6-2.2 1.3-.5 2H9.8l-.5-2-2.2-1.3-2 .6L2.8 15l1.6-1.5v-3L2.8 9l2.3-4.2 2 .6z"/><circle cx="12" cy="12" r="3.3"/>',

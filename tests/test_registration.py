@@ -80,6 +80,44 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(Problem, "unexpected model list"):
             self.client.refresh_models()
 
+    def test_rename_checks_provider_identity_and_preserves_saved_settings(self):
+        self.old[URLS][0] = self.model.internal_url
+        self.old[KEYS][0] = self.model.key
+        self.old[CONFIGS]["0"]["enable"] = True
+        item = {"id": "new", "name": "Old", "owned_by": "openai", "urlIdx": 0}
+        for change in ({"id": "adapter"}, {"urlIdx": 1}, {"preset": True}, {"owned_by": "other"}):
+            self.request.reset_mock()
+            self.request.side_effect = [self.old, {"data": [{**item, **change}]}]
+            with self.subTest(change=change), self.assertRaises(Problem):
+                self.client.rename(self.model, "Friendly")
+            self.assertEqual(self.request.call_count, 2)
+        item["info"] = {"id": "new", "version_id": "v1"}
+        saved = {
+            "id": "new",
+            "name": "Old",
+            "meta": {"hidden": True, "description": "Keep"},
+            "params": {"system": "Private"},
+            "access_grants": [{"permission": "read"}],
+        }
+        record = {**saved, "is_active": True, "version_id": "v1", "write_access": True}
+        self.request.reset_mock()
+        self.request.side_effect = [self.old, {"data": [item]}]
+        self.client.rename(self.model, "Friendly", initial=True)
+        self.assertEqual(self.request.call_count, 2)
+        for change in ({"version_id": "v2"}, {"write_access": False}, {"base_model_id": "other"}):
+            self.request.reset_mock()
+            self.request.side_effect = [self.old, {"data": [item]}, {**record, **change}]
+            with self.subTest(change=change), self.assertRaises(Problem):
+                self.client.rename(self.model, "Friendly")
+            self.assertEqual(self.request.call_count, 3)
+        updated = {**item, "name": "Friendly"}
+        self.request.side_effect = [self.old, {"data": [item]}, record, updated, {"data": [updated]}]
+        self.client.rename(self.model, "Friendly")
+        self.assertEqual(
+            self.request.call_args_list[-2],
+            call("/api/v1/models/model/update", {**saved, "name": "Friendly"}),
+        )
+
     def test_wrong_service_is_not_added(self):
         self.request.side_effect = [self.old, {"data": [{"id": "someone-else"}]}]
         with self.assertRaisesRegex(Problem, "expected model"):

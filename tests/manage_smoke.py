@@ -71,6 +71,58 @@ def exercise(page, base, name, history):
     assert not errors, errors
 
 
+def exercise_profile(page, base, name):
+    """Test the profile with a disposable Node image. No inference or model downloads."""
+    page.goto(base)
+    page.set_viewport_size({"width": 320, "height": 700})
+    page.locator("#add").click()
+    dialog = page.locator("dialog")
+    profile = dialog.locator("[name=profile]")
+    repo = dialog.locator("[name=repo]")
+    expect(profile).to_have_value("standard")
+    profile.select_option("nemochonk")
+    expect(repo).to_have_value(runtime.NEMOCHONK_REPO)
+    expect(dialog.locator("[name=name]")).to_have_value("vllm-nemochonk-nano-95b-a7b")
+    expect(dialog.locator("[name=budget]")).to_have_value("65")
+    expect(dialog.locator("[name=context]")).to_have_value("262144")
+    expect(dialog.locator(".profile-note")).to_be_visible()
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+    repo.fill("test/model")
+    expect(profile).to_have_value("standard")
+    expect(dialog.locator("[name=budget]")).to_have_value("30")
+    dialog.locator("[name=name]").fill(name)
+    repo.fill(runtime.NEMOCHONK_REPO)
+    expect(profile).to_have_value("nemochonk")
+    expect(dialog.locator("[name=name]")).to_have_value(name)
+    dialog.locator("[name=displayName]").fill("Nano <95B> & tools")
+    dialog.locator("[name=port]").fill("18005")
+    dialog.locator("[type=submit]").click()
+    expect(page.locator("#toast")).to_contain_text("Added " + name)
+    expect(page.locator("article h2")).to_have_text("Nano <95B> & tools")
+    info = runtime.inspect(name)[0]
+    assert info["State"]["Status"] == "created"
+    assert runtime.option(info["Config"]["Cmd"], "--load-format") == "mistral"
+    page.locator(".more").click()
+    page.locator("[data-click=edit]").click()
+    expect(profile).to_have_value("nemochonk")
+    expect(dialog.locator("[type=submit]")).to_be_disabled()
+    dialog.locator("[name=context]").fill("65536")
+    dialog.locator("[type=submit]").click()
+    expect(page.locator("#toast")).to_contain_text("Updated " + name)
+    saved = runtime.Model.from_docker(runtime.inspect(name)[0])
+    assert saved.profile == "nemochonk" and saved.context == 65536
+    page.reload()
+    expect(page.locator("article h2")).to_have_text("Nano <95B> & tools")
+    page.locator(".more").click()
+    page.locator("[data-click=rename]").click()
+    expect(dialog.locator("[name=openWebUI]")).to_have_count(0)
+    dialog.locator("[name=displayName]").fill("")
+    dialog.locator("[type=submit]").click()
+    expect(page.locator("article h2")).to_have_text(saved.title)
+    assert runtime.inspect(name)[0]["Id"] == saved.id
+    runtime.docker("rm", saved.id)
+
+
 def exercise_access(page, base, name, network):
     """Only inspect published ports on stopped containers. Never open a LAN listener."""
     errors = []
@@ -206,6 +258,9 @@ def main(root):
                         http.ops.history,
                     )
                     assert not docker("ps", "-aq", "--filter", "label=" + label)
+                    exercise_profile(
+                        browser.new_page(), f"http://127.0.0.1:{http.server_port}/", name
+                    )
                     network = name + "-net"
                     discover = runtime.discover
 

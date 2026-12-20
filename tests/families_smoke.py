@@ -1,5 +1,6 @@
 """Playwright checks for model families with a fake inventory and no Docker calls."""
 
+import json
 import sys
 import threading
 from pathlib import Path
@@ -87,6 +88,13 @@ def exercise(page, url, models, submit):
     click(small, "Choose weights for Small")
     dialog.locator('[value="small-adapter"]').check()
     click(dialog, "Save")
+    page.evaluate("() => { navigator.clipboard.writeText = async s => { window.copied = s }; }")
+    click(small, "Small options")
+    click(small, "Copy Pi JSON")
+    assert json.loads(page.evaluate("window.copied")) == {
+        "id": "small-adapter",
+        "name": "Small · small-adapter",
+    }
     picker.click()
     dialog.locator('[data-variant="big"]').click()
     expect(page.locator("#card-big .weight")).to_have_text("Base model")
@@ -132,6 +140,37 @@ def exercise(page, url, models, submit):
     expect(cards).to_have_count(2)
     expect(picker).to_contain_text("3 variants · 0 serving")
     expect(page.locator("#card-coder")).to_be_visible()
+    # Export an existing provider's model entry without exposing any connection data.
+    name = 'NemoChonk "Nano" <95B> & tools'
+    models[:] = [
+        {
+            **model("nano", "org/NemoChonk", "vllm-nano", "serving"),
+            "title": name,
+            "profile": "nemochonk",
+            "context": 262144,
+        }
+    ]
+    refresh()
+    click(page, name + " options")
+    click(page, "Model details")
+    dialog.locator(".pi-config summary").click()
+    preview = dialog.locator(".pi-json").input_value()
+    assert json.loads(preview) == {
+        "id": "vllm-nano",
+        "name": name,
+        "contextWindow": 262144,
+        "input": ["text", "image"],
+        "reasoning": True,
+        "thinkingLevelMap": {"off": None, "minimal": None, "medium": None, "max": "max"},
+    }
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+    page.evaluate("() => { navigator.clipboard.writeText = async () => { throw Error() }; }")
+    click(dialog, "Copy Pi JSON")
+    expect(dialog).to_contain_text("manually")
+    expect(dialog.locator(".pi-json")).to_have_value(preview)
+    assert dialog.locator(".pi-json").evaluate(
+        "el => el.selectionStart === 0 && el.selectionEnd === el.value.length"
+    )
     assert submit.call_count == 1
     assert not errors, errors
 
