@@ -108,26 +108,48 @@ function toast(text, error = false) {
 
 function showHardware(gpu) {
   const {name, util, temp, power, total, available, kind} = gpu;
-  const count = small.matches ? 50 : 108;
+  const hasMemory = total > 0 && available != null;
+  const count = small.matches || (hasMemory && util != null) ? 52 : 108;
   const amount = total - available;
-  const sensor = (key, label, cls='') =>
-    `<span class="sensor ${cls}">${icon(key,16)}${label}</span>`;
+  const meter = (label, value, text) => {
+    const ticks = percent => Math.round(count * percent / 100);
+    const lit = ticks(value);
+    // Check the reading too, so rounding a partial tick never warns early.
+    const start = limit => value >= limit ? ticks(limit) - 1 : count;
+    const warm = start(80), hot = start(90);
+    const segments = Array.from({length:count}, (_, i) => {
+      if (i >= lit) return '<i></i>';
+      if (i >= hot) return '<i class="lit hot"></i>';
+      if (i >= warm) return '<i class="lit warm"></i>';
+      return '<i class="lit"></i>';
+    });
+    return `<div class="meter" role="meter" aria-label="${esc(label)}" aria-valuenow="${Math.round(value)}"
+        aria-valuetext="${esc(text)}">
+      ${segments.join('')}
+    </div>`;
+  };
+  const sensor = (key, label) => `<span class="sensor">${icon(key,16)}${esc(label)}</span>`;
   const node = $('#hardware');
-  node.hidden = !name && !total;
+  node.hidden = !name && !hasMemory && util == null;
   node.innerHTML = `<div class="hardware-head">
-    <h2>${icon('chip',21)}${esc(name || state.host)}<span class="memory-kind">${kind}</span></h2>
+    <h2>${icon('chip',21)}${esc(name || state.host)}</h2>
     <div class="sensors">
-      ${util == null ? '' : sensor('pulse', util+'% GPU')}
+      ${hasMemory ? `<span class="available">${size(available)} available</span>` : ''}
       ${temp == null ? '' : sensor('temp', temp+'°C')}
-      ${power == null ? '' : sensor('bolt', Math.round(power)+' W', 'power')}
+      ${power == null ? '' : sensor('bolt', Math.round(power)+' W')}
     </div>
     </div>
-    ${total ? `<div class="meter" role="meter" aria-label="${kind} used" aria-valuenow="${Math.round(amount/total*100)}"
-          aria-valuetext="${size(amount)} of ${size(total)}">
-        ${Array.from({length:count}, (_,i) => i < Math.round(count*amount/total) ? '<i class="lit"></i>' : '<i></i>').join('')}
-      </div>
-      <div class="bar-labels"><span><b>${size(amount)}</b> <span class="slash">/</span> ${size(total)}</span>
-      <span class="free">${size(available)} available</span></div>` : ''}`;
+    <div class="gauges">
+      ${hasMemory ? `<div>
+        ${meter(kind+' used', amount / total * 100, size(amount)+' of '+size(total))}
+        <div class="bar-labels">${sensor('memory', kind)}
+          <span><b>${size(amount)}</b> <span class="slash">/</span> ${size(total)}</span></div>
+      </div>` : ''}
+      ${util == null ? '' : `<div class="utilization">
+        ${meter('GPU utilization', util, util+'%')}
+        <div class="bar-labels">${sensor('pulse', 'GPU utilization')}<b>${util}%</b></div>
+      </div>`}
+    </div>`;
 }
 
 const requestLabel = requests => requests > 0 ? `· ${requests} active` : '';

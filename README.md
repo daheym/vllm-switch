@@ -155,7 +155,9 @@ Switch leaves live loading off when creating containers. [vLLM warns about runti
 
 ### Memory and recovery
 
-The gauge shows GPU 0 when dedicated VRAM is available, otherwise it uses Linux system memory. On unified-memory systems, CPU and GPU workloads share the pool. Stopping a container can free more memory than moving weights to the CPU. Budgets estimate `--gpu-memory-utilization` against a single pool. Actual allocations vary.
+The memory bar shows dedicated VRAM on GPU 0 when available. Otherwise it shows Linux system memory. A second bar shows GPU utilization when `nvidia-smi` reports it. On both bars, filled segments turn amber starting at 80% and coral starting at 90%.
+
+On unified-memory systems, CPU and GPU workloads share the pool. Stopping a container can free more memory than moving weights to the CPU. Budgets estimate `--gpu-memory-utilization` against a single pool. Actual allocations vary.
 
 Switch runs one operation at a time. It protects auto-remove containers and checks running and queued requests when vLLM exposes metrics. New traffic can arrive after this check. Avoid sending requests during a switch. Docker allows 45 seconds for graceful shutdown.
 

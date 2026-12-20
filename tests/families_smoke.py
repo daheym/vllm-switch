@@ -24,7 +24,8 @@ def model(ident, repo, alias, status):
     return item.public()
 
 
-def exercise(page, url, models, submit):
+def exercise(page, url, snapshot, submit):
+    models, gpu = snapshot["models"], snapshot["gpu"]
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.add_init_script("localStorage.setItem('switch.interval', '0')")
@@ -39,6 +40,36 @@ def exercise(page, url, models, submit):
     def refresh():
         with page.expect_response("**/api/state"):
             click(page, "Refresh status")
+
+    # Memory and GPU load are independent. Zero load is a valid reading.
+    memory = page.get_by_role("meter", name="Unified memory used")
+    utilization = page.get_by_role("meter", name="GPU utilization")
+    expect(memory).to_have_attribute("aria-valuenow", "75")
+    expect(utilization).to_have_attribute("aria-valuenow", "50")
+    meters = page.get_by_role("meter")
+    assert meters.evaluate_all("([memory, gpu]) => memory.offsetTop === gpu.offsetTop")
+    expect(meters.locator(".warm, .hot")).to_have_count(0)
+    gpu.update(available=24, util=90)
+    refresh()
+    expect(memory.locator(".lit.warm")).to_have_count(1)
+    expect(memory.locator(".hot")).to_have_count(0)
+    expect(utilization.locator(".lit.hot")).to_have_count(1)
+    expect(meters.locator("i:not(.lit):is(.warm,.hot)")).to_have_count(0)
+    gpu["util"] = 0
+    refresh()
+    expect(utilization).to_have_attribute("aria-valuenow", "0")
+    expect(utilization.locator(".lit")).to_have_count(0)
+    split_width = memory.bounding_box()["width"]
+    gpu["util"] = None
+    refresh()
+    expect(utilization).to_have_count(0)
+    assert memory.bounding_box()["width"] > split_width
+    gpu["util"] = 100
+    refresh()
+    expect(utilization).to_have_attribute("aria-valuenow", "100")
+    expect(utilization.locator("i:not(.lit)")).to_have_count(0)
+    expect(utilization.locator("i:first-child")).to_have_class("lit")
+    expect(utilization.locator("i:last-child")).to_have_class("lit hot")
 
     # A single size and an unrelated model keep their individual cards.
     expect(cards).to_have_count(2)
@@ -144,6 +175,7 @@ def exercise(page, url, models, submit):
     expect(cards).to_have_count(1)
     expect(picker).to_contain_text("4 variants · 3 serving")
     page.set_viewport_size({"width": 320, "height": 700})
+    assert meters.evaluate_all("([memory, gpu]) => memory.offsetTop < gpu.offsetTop")
     picker.click()
     dialog.locator('[data-variant="sleep"]').click()
     expect(page.locator("#card-sleep [data-click=start]")).to_have_text("Wake")
@@ -203,7 +235,14 @@ def main():
         model("small", "Qwen/Qwen4-4B", "small", "stopped"),
         model("other", "Qwen/Qwen4.5-4B", "other", "serving"),
     ]
-    snapshot = {"models": models, "gpu": {"kind": "System memory"}, "host": "test"}
+    gpu = {
+        "name": "NVIDIA GB10",
+        "kind": "Unified memory",
+        "total": 120,
+        "available": 30,
+        "util": 50,
+    }
+    snapshot = {"models": models, "gpu": gpu, "host": "test"}
     with (
         ThreadingHTTPServer(("127.0.0.1", 0), Dashboard) as http,
         patch("runtime.snapshot", return_value=snapshot),
@@ -216,7 +255,10 @@ def main():
         try:
             browser = pw.chromium.launch()
             exercise(
-                browser.new_page(), f"http://127.0.0.1:{http.server_port}/", models, http.ops.submit
+                browser.new_page(),
+                f"http://127.0.0.1:{http.server_port}/",
+                snapshot,
+                http.ops.submit,
             )
             browser.close()
         finally:
