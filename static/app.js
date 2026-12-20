@@ -130,9 +130,11 @@ function showHardware(gpu) {
       <span class="free">${size(available)} available</span></div>` : ''}`;
 }
 
+const requestLabel = requests => requests > 0 ? `· ${requests} active` : '';
+
 function statusBadge(m) {
   return `<span class="status ${esc(m.status)}"><i class="dot"></i>${esc(statusLabel[m.status] || m.status)}
-    ${m.requests > 0 ? `<span class="requests">· ${m.requests} active</span>` : ''}</span>`;
+    <span class="requests">${requestLabel(m.requests)}</span></span>`;
 }
 
 function card(m, hue, group) {
@@ -228,9 +230,17 @@ function render() {
     }
     if (cards.children[i] !== node) cards.insertBefore(node, cards.children[i] || null);
     const hue = i % 6;
-    const key = JSON.stringify([m, hue, group.name, group.members.length, group.members.filter(isServing).length,
+    // Keep the artwork in place as the request count changes.
+    const {requests, ...details} = m;
+    node.toggleAttribute('data-busy', !offline && isServing(m) && requests > 0);
+    const key = JSON.stringify([details, hue, group.name, group.members.length, group.members.filter(isServing).length,
       activePeers(m).length, gpu.total, !!job, pending, offline, storage.read('weight.'+m.name), webui(), state.registration]);
-    if (node.renderKey === key || node.querySelector('.menu')) return;
+    if (node.renderKey === key || node.querySelector('.menu')) {
+      const count = node.querySelector('.requests');
+      const label = requestLabel(requests);
+      if (count.textContent !== label) count.textContent = label;
+      return;
+    }
     const focus = node.contains(document.activeElement) && document.activeElement.dataset.click;
     node.className = 'card' + (isServing(m) ? '' : ' off');
     node.dataset.hue = hue;

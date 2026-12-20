@@ -159,7 +159,9 @@ The gauge shows GPU 0 when dedicated VRAM is available, otherwise it uses Linux 
 
 Switch runs one operation at a time. It protects auto-remove containers and checks running and queued requests when vLLM exposes metrics. New traffic can arrive after this check. Avoid sending requests during a switch. Docker allows 45 seconds for graceful shutdown.
 
-**Serving** means the server passed its health check. **Running** confirms Docker state when no endpoint is detectable. If a loading container exits, times out or is canceled, Switch attempts to restart the containers it stopped once it can confirm the target is down. Check **Activity** before retrying a failed switch. Keep the dashboard running during changes.
+**Serving** means the server passed its health check. **Running** confirms Docker state when no endpoint is detectable. The pattern on a model card moves only when the latest refresh shows running or queued requests for the displayed variant. It stays still if you prefer reduced motion.
+
+If a loading container exits, times out or is canceled, Switch attempts to restart the containers it stopped once it can confirm the target is down. Check **Activity** before retrying a failed switch. Keep the dashboard running during changes.
 
 ## Connect Open WebUI
 

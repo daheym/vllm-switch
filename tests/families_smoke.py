@@ -53,7 +53,30 @@ def exercise(page, url, models, submit):
     expect(cards).to_have_count(2)
     expect(picker).to_contain_text("3 variants · 1 serving")
     expect(page.locator("#running")).to_have_text("2 of 4 serving")
-    expect(page.locator("#card-big")).to_be_visible()
+    big = page.locator("#card-big")
+    expect(big).to_be_visible()
+
+    # Only the busy variant moves, and count changes keep the same animation.
+    art = big.locator(".art")
+    assert not art.evaluate("svg => svg.getAnimations().length")
+    models[2]["requests"] = 1
+    refresh()
+    expect(big.locator(".requests")).to_have_text("· 1 active")
+    motion = art.evaluate_handle("svg => svg.getAnimations()[0]")
+    assert motion.evaluate("animation => animation.playState === 'running'")
+    assert not page.locator("#card-other .art").evaluate("svg => svg.getAnimations().length")
+    models[2]["requests"] = 3
+    refresh()
+    expect(big.locator(".requests")).to_have_text("· 3 active")
+    assert art.evaluate("(svg, motion) => svg.getAnimations().includes(motion)", motion)
+    page.emulate_media(reduced_motion="reduce")
+    assert not art.evaluate("svg => svg.getAnimations().length")
+    page.emulate_media(reduced_motion="no-preference")
+    models[2]["requests"] = 0
+    refresh()
+    expect(big.locator(".requests")).to_be_hidden()
+    assert not art.evaluate("svg => svg.getAnimations().length")
+
     picker.click()
     expect(dialog.locator(".variant")).to_have_count(3)
     expect(dialog).to_contain_text("Sleeping")

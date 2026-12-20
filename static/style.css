@@ -81,8 +81,18 @@ h1 { margin-right: auto; font-size: 32px; font-weight: 640; letter-spacing: -.05
 .card-head { position: relative; isolation: isolate; overflow: hidden; border-radius: 18px 18px 0 0; padding: 19px 24px 22px; background: radial-gradient(ellipse at 87% 64%, color-mix(in srgb, var(--tint) 13%, transparent), transparent 62%), linear-gradient(110deg, transparent 10%, color-mix(in srgb, var(--tint) 5%, transparent)); border-bottom: 1px solid #ffffff0f }
 .art { position: absolute; z-index: -1; height: 100%; width: 75%; top: 0; right: 0; color: var(--tint); mask-image: linear-gradient(100deg, transparent 4%, #0001 21%, black 70%) }
 .off .art { opacity: .6 }
+@property --wave-phase { syntax: '<angle>'; inherits: true; initial-value: 0deg }
+@keyframes wave { to { --wave-phase: 1turn } }
+@media (prefers-reduced-motion: no-preference) {
+  .card[data-busy] .art { animation: wave 5.6s linear infinite }
+  .card[data-busy] .art path {
+    translate: calc(11px * (cos(var(--wave-phase)) - 1)) 0;
+    rotate: calc(4deg * sin(var(--wave-phase)))
+  }
+}
 .card-top { height: 29px; justify-content: space-between; margin-bottom: 28px }
 .status { gap: 7px; color: #8ae5b8; font-size: 12px; font-weight: 520; padding: 4px 10px; background-color: #273931; border-radius: 20px }
+.requests:empty { display: none }
 .dot { height: 7px; width: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--accent) }
 .status:not(.serving) { background: #363639; color: #c3c3c8 }
 .status:not(.serving) .dot { background: currentColor }

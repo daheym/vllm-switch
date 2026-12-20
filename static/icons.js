@@ -41,7 +41,8 @@ export function artwork(index) {
     const d = shape
       ? `M0 ${88+t*57} C105 ${8+t*170} 121 ${233-t*126} 200 ${112-t*37} S280 ${24+t*80} 394 ${71+t*53}`
       : `M0 ${108-t*21} C84 ${157-t*96} 118 ${28+t*154} 181 ${61+t*52} S295 ${214-t*198} 398 ${1+t*112}`;
-    curves.push(`<path d="${d}" opacity="${.28+.57*Math.sin(t*2.7)}"/>`);
+    // Offset the pivots so the strands twist together as the ribbon moves.
+    curves.push(`<path d="${d}" transform-origin="${60+t*240} 80" opacity="${.28+.57*Math.sin(t*2.7)}"/>`);
   }
   return `<svg viewBox="0 0 360 160" preserveAspectRatio="none" class="art" fill="none" stroke="currentColor" stroke-width=".92" aria-hidden="true">${curves.join('')}</svg>`;
 }
