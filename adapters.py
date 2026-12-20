@@ -158,6 +158,12 @@ def selection(item, base, taken):
     return name, adapter
 
 
+def mount(directory, path):
+    if any(c in str(directory) for c in (",", '"', "\n")):
+        raise Problem("Choose a simpler host path for the adapter library.")
+    return ["--mount", f"type=bind,src={directory},dst={path},readonly"]
+
+
 def startup(items, base, alias):
     """Return Docker mount options and vLLM arguments separately."""
     if not isinstance(items, list) or len(items) > MAX_ADAPTERS:
@@ -172,10 +178,8 @@ def startup(items, base, alias):
         rank = max(rank, adapter.rank)
         path = adapter.source
         if adapter.directory:
-            if any(c in str(adapter.directory) for c in (",", '"', "\n")):
-                raise Problem("Choose a simpler host path for the adapter library.")
             path = f"/adapters/{name}"
-            mounts.extend(["--mount", f"type=bind,src={adapter.directory},dst={path},readonly"])
+            mounts.extend(mount(adapter.directory, path))
         modules.append(f"{name}={path}")
     return mounts, [
         "--enable-lora",
@@ -186,6 +190,42 @@ def startup(items, base, alias):
         "--lora-modules",
         *modules,
     ]
+
+
+def preserve_startup(extra, existing):
+    """Keep Switch's startup modules without fetching remote metadata again."""
+    mounts = []
+    unsupported = Problem("Check the original startup adapters and mounts before editing.")
+    bindings = {
+        m["Destination"]: m for m in existing if m["Destination"] != "/root/.cache/huggingface"
+    }
+    if extra:
+        if (
+            not 1 <= len(extra) - 6 <= MAX_ADAPTERS
+            or extra[:2] != ["--enable-lora", "--max-lora-rank"]
+            or extra[2] not in map(str, RANKS)
+            or extra[3:6] != ["--max-loras", str(len(extra) - 6), "--lora-modules"]
+        ):
+            raise unsupported
+        for module in extra[6:]:
+            name, _, source = module.partition("=")
+            if not valid_name(name):
+                raise unsupported
+            if source == f"/adapters/{name}":
+                binding = bindings.pop(source, None)
+                root = library()
+                if not binding or binding["Type"] != "bind" or binding["RW"] or not root:
+                    raise unsupported
+                directory = Path(binding["Source"])
+                folder = directory.parent if directory.parent.parent == root else directory
+                if folder.parent != root or resolve(folder.name).directory != directory:
+                    raise unsupported
+                mounts.extend(mount(directory, source))
+            elif source.count("/") != 1 or not all(valid_name(p) for p in source.split("/")):
+                raise unsupported
+    if bindings:
+        raise unsupported
+    return mounts, extra
 
 
 def location(model, adapter):

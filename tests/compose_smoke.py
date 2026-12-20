@@ -56,6 +56,10 @@ def exercise(root, ops, name, peer):
                 page.goto(f"https://{http.canonical_host}/")
                 page.fill("[name=password]", password)
                 page.click("[type=submit]")
+                page.get_by_role("button", name="Base options").click()
+                expect(page.locator("[data-click=edit]")).to_be_disabled()
+                expect(page.locator("[data-click=delete]")).to_be_disabled()
+                page.keyboard.press("Escape")
                 page.get_by_role("button", name="Add LoRA adapter to Base").click()
                 expect(page.locator("dialog select.source")).to_be_visible()
                 page.keyboard.press("Escape")
@@ -81,6 +85,28 @@ def exercise(root, ops, name, peer):
                 expect(page.locator("input[value=code]")).to_be_visible()
                 expect(page.locator("input[value=before]")).to_be_visible()
                 assert runtime.inspect(name)[0]["Id"] != old
+                page.keyboard.press("Escape")
+                page.get_by_role("button", name="Stop", exact=True).click()
+                page.get_by_role("button", name="Stop model", exact=True).click()
+                expect(page.locator("#toast")).to_contain_text("Stopped Base")
+                page.get_by_role("button", name="Base options").click()
+                page.locator("[data-click=edit]").click()
+                expect(page.locator("[name=budget]")).to_have_value("30")
+                page.fill("[name=budget]", "15")
+                page.fill("[name=context]", "8192")
+                page.get_by_role("button", name="Review changes").click()
+                expect(page.locator("dialog")).to_contain_text("30% → 15%")
+                page.get_by_role("button", name="Save changes").click()
+                expect(page.locator("#toast")).to_contain_text("Updated " + name, timeout=25000)
+                edited = runtime.discover()[0][0]
+                assert (edited.status, edited.budget, edited.context) == (
+                    "stopped",
+                    0.15,
+                    8192,
+                )
+                page.get_by_role("button", name="Start", exact=True).click()
+                page.get_by_role("button", name="Start model").click()
+                expect(page.locator("#toast")).to_contain_text("Base is ready")
                 browser.close()
         finally:
             http.shutdown()
@@ -88,7 +114,8 @@ def exercise(root, ops, name, peer):
     assert (
         "PENDING" in modified and "# keep comment" in modified and "code=/adapters/code" in modified
     )
-    assert "code=/adapters/code" not in (root / "compose.previous.yaml").read_text()
+    assert '"0.30"  # budget' in (root / "compose.previous.yaml").read_text()
+    assert '"0.15"  # budget' in modified
     model = runtime.discover()[0][0]
     assert model.lora_rank == 32
     assert model.weights == ["base", "before", "code"]
@@ -119,13 +146,19 @@ def exercise(root, ops, name, peer):
     assert updated.status == "stopped"
     ops.run({"action": "start", "id": updated.id})
     assert runtime.discover()[0][0].weights == ["base", "before", "code", "offline"]
+    ops.run({"action": "stop", "id": updated.id})
+    delete = {"action": "delete_compose", "id": updated.id, "confirmName": name}
+    delete["confirmation"] = ops.model_preview(delete)
+    assert "Deleted" in ops.run(delete)
+    assert not runtime.discover()[0]
+    assert "  llm:" not in (root / "compose.yaml").read_text()
+    assert "  llm:" in (root / "compose.previous.yaml").read_text()
+    assert (root / "adapters/code/adapter_model.safetensors").read_bytes() == b"fixture"
     sibling = runtime.inspect(peer["Id"])[0]
     assert (
         sibling["State"]["StartedAt"] == peer["State"]["StartedAt"] and sibling["State"]["Running"]
     )
-    print(
-        "Compose preview, cancel, restart, environment preservation, rollback and stopped save passed."
-    )
+    print("Compose preview, restart, environment preservation, rollback, edit and delete passed.")
 
 
 def main(root):
@@ -157,6 +190,10 @@ def main(root):
       - org/model
       - --served-model-name
       - base
+      - --gpu-memory-utilization
+      - "0.30"  # budget
+      - --max-model-len
+      - "4096"
       - --enable-lora
       - --max-lora-rank
       - "16"

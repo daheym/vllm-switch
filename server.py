@@ -116,13 +116,16 @@ class Dashboard(BaseHTTPRequestHandler):
                     return self.send(200, ops.registration.status())
                 if path == "/api/adapters/inspect":
                     return self.send(200, adapters.resolve(data.get("source")).public())
-                if path == "/api/adapters/preview" or (
-                    path == "/api/action" and data.get("action") == "save_lora"
+                if path in ("/api/adapters/preview", "/api/models/preview") or (
+                    path == "/api/action"
+                    and data.get("action") in ("save_lora", "edit_compose", "delete_compose")
                 ):
                     if not login:
                         return self.send(403, {"error": "Compose changes require dashboard login."})
                     if path == "/api/adapters/preview":
                         return self.send(200, ops.adapter_preview(data))
+                    if path == "/api/models/preview":
+                        return self.send(200, ops.model_preview(data))
                 if path == "/api/action":
                     return self.send(202, {"job": ops.submit(data)})
                 if path == "/api/cancel":
@@ -214,14 +217,12 @@ def main():
         return
     ops = Operations(ROOT / ".data" / "history.json", args.startup_timeout)
     if args.lan:
-        if not any(
-            args.lan.network.subnet_of(ipaddress.IPv4Network(cidr))
-            for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-        ):
+        if not any(args.lan.network.subnet_of(net) for net in runtime.LAN_NETWORKS):
             parser.error("Use a private LAN IPv4 address and its subnet prefix.")
         if not credentials.exists():
             parser.error("Initialize the login with python3 server.py --reset-login first.")
         login = auth.Login(credentials)
+        ops.lan_ip = str(args.lan.ip)
         if target := os.environ.get("OPEN_WEBUI_CONTAINER"):
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", target):
                 parser.error("OPEN_WEBUI_CONTAINER must be a Docker container name.")

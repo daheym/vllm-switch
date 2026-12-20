@@ -7,10 +7,13 @@ const spinning = '<span class="spinner"></span>';
 const modal = $('#modal');
 const storage = {
   read: key => localStorage.getItem('switch.' + key),
-  save: (key, value) => localStorage.setItem('switch.' + key, value)
+  save: (key, value) => localStorage.setItem('switch.' + key, value),
+  remove: key => localStorage.removeItem('switch.' + key)
 };
 const small = matchMedia('(max-width: 700px)');
 const isServing = m => m.status === 'serving';
+const canManage = m => !m.ephemeral && (m.compose_service ? state.login : m.managed && !state.restricted);
+const isStopped = m => ['stopped', 'failed'].includes(m.status);
 const canSaveAdapter = m => state?.login && m.compose_service && !m.ephemeral &&
   (m.status === 'stopped' || isServing(m));
 const canStart = m => ['stopped', 'failed', 'sleeping'].includes(m.status);
@@ -21,6 +24,7 @@ const webui = () => storage.read('webui') || state?.webui || '';
 const weight = m => m.weights.find(w => w === storage.read('weight.' + m.name)) || m.weights[0];
 const weightLabel = (m, id) => id === m.weights[0] ? 'Base model' : id;
 const size = n => n == null ? '—' : n.toFixed(1) + ' GiB';
+const accessLabels = {local:'Localhost only', lan:'LAN with API key', webui:'Open WebUI network'};
 const percent = n => Math.round(n * 100) + '%';
 const budget = m => m.budget && state.gpu.total && state.gpu.kind !== 'System memory'
   ? m.budget * state.gpu.total : null;
@@ -28,7 +32,48 @@ const date = seconds => new Date(seconds * 1000).toLocaleString(undefined,
   {month:'short', day:'numeric', hour:'numeric', minute:'2-digit', second:'2-digit'});
 const statusLabel = {serving:'Serving', running:'Running', loading:'Loading', stopped:'Stopped',
   sleeping:'Sleeping', failed:'Failed', restarting:'Restarting', dead:'Unavailable', paused:'Paused'};
-let state, poll, watching, messageTimer, pending = false, polling = false, offline = false;
+let state, poll, watching, deleting, messageTimer, pending = false, polling = false, offline = false;
+
+// Keep the full inventory for memory forecasts, peer selection and all actions.
+// Only the cards are grouped. An explicit choice lasts until the page is reloaded.
+const selectedVariants = new Map();
+const modelName = value => String(value || '').split('/').filter(Boolean).pop()
+  ?.replace(/^vllm[-_]/i, '').replace(/[-_:\s]+/g, ' ').trim() || '';
+const variantToken = /^(?:\d+(?:\.\d+)?[bm]|(?:nv|mx)?fp(?:4|8|16|32)|bf16|int[48]|awq|gptq|gguf|i?q[2-8]|\d+bit)$/i;
+
+function suggestedFamily(m) {
+  for (const name of [modelName(m.repo), modelName(m.alias)]) {
+    const parts = name.split(' ');
+    const index = parts.findIndex(part => variantToken.test(part));
+    if (index > 0) return parts.slice(0, index).join(' ');
+  }
+  return '';
+}
+
+function modelGroups(models) {
+  const groups = new Map();
+  const suggestions = models.map(suggestedFamily);
+  // An unsuffixed base (e.g. Qwen4) can join Qwen4-AWQ. Identical repository
+  // names alone are not evidence of variants.
+  const known = new Set(suggestions.filter(Boolean).map(name => name.toLowerCase()));
+  models.forEach((m, i) => {
+    const automatic = suggestions[i] || [modelName(m.repo), modelName(m.alias)]
+      .find(name => known.has(name.toLowerCase())) || '';
+    const name = storage.read('family.' + m.name) ?? automatic;
+    const key = name.toLowerCase() || m;
+    if (!groups.has(key)) groups.set(key, {name, members:[]});
+    groups.get(key).members.push(m);
+  });
+  return [...groups.values()];
+}
+
+function displayedVariant({name, members}) {
+  const selected = selectedVariants.get(name.toLowerCase());
+  return members.find(m => m.name === selected) || members.find(isServing) ||
+    members.find(m => ['running', 'loading', 'restarting', 'sleeping'].includes(m.status)) || members[0];
+}
+
+const groupFor = m => modelGroups(state.models).find(group => group.members.includes(m));
 
 document.querySelectorAll('[data-icon]').forEach(node => {
   node.innerHTML = icon(node.dataset.icon, node.closest('.link') ? 16 : 19);
@@ -85,8 +130,14 @@ function showHardware(gpu) {
       <span class="free">${size(available)} available</span></div>` : ''}`;
 }
 
-function card(m, hue) {
+function statusBadge(m) {
+  return `<span class="status ${esc(m.status)}"><i class="dot"></i>${esc(statusLabel[m.status] || m.status)}
+    ${m.requests > 0 ? `<span class="requests">· ${m.requests} active</span>` : ''}</span>`;
+}
+
+function card(m, hue, group) {
   const title = esc(m.title);
+  const grouped = group.members.length > 1;
   const serving = isServing(m);
   const peers = activePeers(m);
   const disabled = state.job || pending || offline ? 'disabled' : '';
@@ -112,11 +163,13 @@ function card(m, hue) {
   return `<div class="card-head">
       ${artwork(hue)}
       <div class="card-top">
-        <span class="status ${esc(m.status)}"><i class="dot"></i>${esc(statusLabel[m.status] || m.status)}
-        ${m.requests > 0 ? `<span class="requests">· ${m.requests} active</span>` : ''}</span>
+        ${grouped ? `<button class="variants" data-click="variants" aria-haspopup="dialog">
+          ${icon('layers',16)}<strong>${esc(group.name)}</strong>
+          <span>${group.members.length} variants · ${group.members.filter(isServing).length} serving</span>
+          ${icon('down',15)}</button>` : statusBadge(m)}
         <button class="icon more" aria-label="${title} options" aria-expanded="false" data-click="more">${icon('dots',21)}</button>
       </div>
-      <h2 title="${title}">${title}</h2>
+      <div class="card-title"><h2 title="${title}">${title}</h2>${grouped ? statusBadge(m) : ''}</div>
       <div class="container">${icon('cube',15)}<span>${esc(m.name)}</span>${m.endpoint ? `<span>·</span><span>:${m.endpoint[1]}</span>` : ''}</div>
     </div>
     <div class="card-body">
@@ -159,24 +212,29 @@ function render() {
     return;
   }
   cards.querySelector('.empty')?.remove();
+  const groups = modelGroups(models);
+  const visible = groups.map(displayedVariant);
+  const ids = new Set(visible.map(m => m.id));
   for (const child of [...cards.children]) {
-    if (!modelById(child.dataset.id)) child.remove();
+    if (!ids.has(child.dataset.id)) child.remove();
   }
-  models.forEach((m, i) => {
+  visible.forEach((m, i) => {
+    const group = groups[i];
     let node = document.getElementById('card-' + m.id);
     if (!node) {
       node = document.createElement('article');
       node.dataset.id = m.id;
       node.id = 'card-' + m.id;
-      cards.insertBefore(node, cards.children[i] || null);
     }
+    if (cards.children[i] !== node) cards.insertBefore(node, cards.children[i] || null);
     const hue = i % 6;
-    const key = JSON.stringify([m, hue, activePeers(m).length, gpu.total, !!job, pending, offline, storage.read('weight.'+m.name), webui(), state.registration]);
+    const key = JSON.stringify([m, hue, group.name, group.members.length, group.members.filter(isServing).length,
+      activePeers(m).length, gpu.total, !!job, pending, offline, storage.read('weight.'+m.name), webui(), state.registration]);
     if (node.renderKey === key || node.querySelector('.menu')) return;
     const focus = node.contains(document.activeElement) && document.activeElement.dataset.click;
     node.className = 'card' + (isServing(m) ? '' : ' off');
     node.dataset.hue = hue;
-    node.innerHTML = card(m, hue);
+    node.innerHTML = card(m, hue, group);
     node.renderKey = key;
     if (focus) node.querySelector(`[data-click="${focus}"]`)?.focus({preventScroll:true});
   });
@@ -198,6 +256,17 @@ async function refresh(manual = false) {
     offline = false;
     $('#error').hidden = true;
     const result = state.history.find(x => x.id === watching);
+    if (deleting) {
+      const finished = state.history.find(x => x.id === deleting.job);
+      if (finished?.ok) {
+        storage.remove('family.' + deleting.name);
+        storage.remove('weight.' + deleting.name);
+        for (const [family, name] of selectedVariants) {
+          if (name === deleting.name) selectedVariants.delete(family);
+        }
+      }
+      if (finished) deleting = null;
+    }
     if (result) {
       toast(result.message, !result.ok);
       watching = null;
@@ -224,6 +293,7 @@ async function submit(data) {
   try {
     const result = await request('action', data);
     watching = result.job;
+    if (data.confirmName) deleting = {job:result.job, name:data.confirmName};
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -281,11 +351,15 @@ function startModel(m) {
 function switchModel(m) {
   const peers = activePeers(m);
   const serving = isServing(m);
+  const {members} = groupFor(m);
+  const replacingVariant = !serving && members.some(isServing);
   const verb = m.status === 'sleeping' ? 'Wake' : 'Start';
   const title = serving ? 'Serve only ' + m.title : 'Switch to ' + m.title;
-  popup(title, `<p>${serving ? 'Keep this model running and stop the selected containers.'
+  popup(title, `${members.length > 1 ? `<p><strong>${esc(m.name)}</strong> · ${esc(m.repo)}</p>` : ''}
+    <p>${serving ? 'Keep this model running and stop the selected containers.'
     : 'Select the containers to stop before loading this model. Clear all to run alongside them.'}</p>
-    ${peers.map(p => `<label class="choice"><input name="release" type="checkbox" value="${p.id}" checked>
+    ${peers.map(p => `<label class="choice"><input name="release" type="checkbox" value="${p.id}"
+      ${!replacingVariant || members.includes(p) ? 'checked' : ''}>
       <span>${esc(p.title)}<small>${esc(p.name)}</small></span><small>${size(budget(p))}</small></label>`).join('')}
     <p class="hint" id="forecast"></p>
     ${actions('Switch')}`, form => {
@@ -301,6 +375,57 @@ function switchModel(m) {
   };
   modal.querySelector('form').onchange = forecast;
   forecast();
+}
+
+function variants(m) {
+  const {name, members} = groupFor(m);
+  popup(name + ' variants', `<p>View a variant without starting or stopping any models.</p>
+    ${members.map(item => `<button type="button" class="choice variant" aria-pressed="${item === m}" data-variant="${esc(item.id)}">
+      <strong>${item === m ? icon('check',16) : ''}${esc(item.title)}</strong>${statusBadge(item)}
+      <small>${esc(item.repo)}</small>
+      <small>${esc(item.name)}${item.budget ? ' · ' + (budget(item) ? size(budget(item)) : percent(item.budget)) : ''}</small>
+    </button>`).join('')}`);
+  modal.querySelector('[aria-pressed=true]').focus();
+  modal.querySelector('form').onclick = e => {
+    const button = e.target.closest('[data-variant]');
+    if (!button) return;
+    const item = modelById(button.dataset.variant);
+    modal.close();
+    if (!item || groupFor(item).name.toLowerCase() !== name.toLowerCase()) {
+      return toast('The model family changed. Review the available variants.', true);
+    }
+    selectedVariants.set(name.toLowerCase(), item.name);
+    render();
+    document.getElementById('card-' + item.id)?.querySelector('.variants')?.focus({preventScroll:true});
+  };
+}
+
+function editFamily(m) {
+  const key = 'family.' + m.name;
+  const saved = storage.read(key);
+  const names = modelGroups(state.models).map(group => group.name).filter(Boolean);
+  popup('Model family', `<p>Give related models the same family name to share one card in this browser.</p>
+    <label class="field">Family name for ${esc(m.name)}
+      <input name="family" list="families" maxlength="96" value="${esc(saved)}"
+        placeholder="${esc(suggestedFamily(m) || 'e.g. Qwen4')}" autocomplete="off">
+      <datalist id="families">${names.map(name => `<option value="${esc(name)}"></option>`).join('')}</datalist>
+      <span class="hint">Leave blank to group automatically by model name.</span>
+    </label>
+    <label class="choice"><input type="checkbox" name="separate" ${saved === '' ? 'checked' : ''}>
+      <span>Show this model separately</span></label>
+    ${actions('Save changes')}`, form => {
+    const name = form.get('family')?.trim();
+    if (form.has('separate')) storage.save(key, '');
+    else if (name) storage.save(key, name);
+    else storage.remove(key);
+    modal.close();
+    render();
+    toast(form.has('separate') ? 'Model shown separately.' :
+      name ? `Saved ${name} as the family for ${m.title}.` : 'Automatic grouping restored.');
+  });
+  const {family, separate} = modal.querySelector('form').elements;
+  separate.onchange = () => family.disabled = separate.checked;
+  separate.onchange();
 }
 
 function chatURL(id) {
@@ -356,7 +481,9 @@ function weights(m) {
 function showDetails(m) {
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
-    ['Model ID', weight(m)], ['API endpoint', m.endpoint && `http://${m.endpoint.join(':')}/v1`],
+    ['Model ID', weight(m)],
+    ...(m.access ? [['API access', accessLabels[m.access]]] : []),
+    ['API endpoint', m.endpoint && `http://${m.endpoint.join(':')}/v1`],
     ['LoRA', m.lora_rank ? `${m.lora_runtime ? 'Live loading' : 'Startup only'} · Rank ≤ ${m.lora_rank}` : 'Disabled'],
     ...(m.internal_url ? [['Open WebUI API', m.internal_url]] : []),
     ['Context', m.context && m.context.toLocaleString() + ' tokens'],
@@ -366,6 +493,7 @@ function showDetails(m) {
     <dd>${esc(val ?? '—')}${['API endpoint','Open WebUI API','Model ID'].includes(key) && val ?
     `<button class="icon" type="button" aria-label="Copy ${key}" data-click="copy" data-copy="${esc(val)}">${icon('copy',15)}</button>` : ''}</dd></div>`).join('')}</dl>
     <p class="hint">The memory budget is set by vLLM’s GPU memory utilization flag. Actual usage varies.</p>
+    ${!canManage(m) && !m.ephemeral ? '<p class="hint">To edit or delete this model, use its original Docker or Compose configuration.</p>' : ''}
     ${m.ephemeral ? '<p class="warning">Auto-remove is enabled. Stop is disabled to keep the container.</p>' : ''}
     ${!m.sleep_supported ? '<p class="hint">Use Stop to release memory. Sleep needs a private, sleep-enabled vLLM server.</p>' : ''}`);
 }
@@ -376,12 +504,17 @@ function toggleMenu(button, m) {
   button.setAttribute('aria-expanded', 'true');
   const menu = document.createElement('div');
   menu.className = 'menu';
+  const disabled = !isStopped(m) || state.job || pending || offline ? 'disabled' : '';
   menu.innerHTML = `<button data-click="details">${icon('info',17)}Model details</button>
+    ${canManage(m) ? `<button data-click="edit" ${disabled}>${icon('edit',17)}Edit model</button>` : ''}
+    <button data-click="family">${icon('layers',17)}Model family</button>
     ${canSaveAdapter(m) ? `<button data-click="add-lora" ${state.job?'disabled':''}>${icon('plus',17)}Add LoRA adapter</button>` : ''}
     ${isServing(m) && webui() ? `<a href="${esc(chatURL(weight(m)))}" target="_blank" rel="noopener noreferrer">${icon('chat',17)}Open chat ${icon('external',14)}</a>` : ''}
     ${isServing(m) && m.internal_url && state.registration?.connected ? `<button data-click="register" ${state.job?'disabled':''}>${icon('plus',17)}Register in Open WebUI</button>` : ''}
     <button data-click="copy" data-copy="${esc(weight(m))}">${icon('copy',17)}Copy model ID</button>
-    ${isServing(m) && m.sleep_supported ? `<button data-click="sleep" ${state.job?'disabled':''}>${icon('moon',17)}Sleep</button>` : ''}`;
+    ${isServing(m) && m.sleep_supported ? `<button data-click="sleep" ${state.job?'disabled':''}>${icon('moon',17)}Sleep</button>` : ''}
+    ${canManage(m) ? `<button data-click="delete" ${disabled}>${icon('trash',17)}Delete model</button>
+      ${!isStopped(m) ? '<span class="menu-note">Stop this model to edit or delete it.</span>' : ''}` : ''}`;
   node.append(menu);
   menu.querySelector('button').focus({preventScroll:true});
 }
@@ -614,6 +747,222 @@ function addStartupAdapter(m) {
   const read = adapterPicker(form, m, true);
 }
 
+function apiFields(model) {
+  const automatic = state.registration?.connected;
+  const selected = model?.access || (state.network && automatic ? 'webui' : 'local');
+  return `<section class="api-access">
+    <label class="field">API access<select name="access">
+      ${Object.entries(accessLabels).map(([mode, label]) => {
+        const unavailable = (mode === 'lan' && !state.lan_ip) || (mode === 'webui' && !state.network);
+        return `<option value="${mode}" ${selected === mode ? 'selected' : ''} ${unavailable ? 'disabled' : ''}>${label}${unavailable ? ' (unavailable)' : ''}</option>`;
+      }).join('')}
+    </select></label>
+    <p class="endpoint-preview" aria-live="polite"></p>
+    <p class="hint warning lan-note" hidden>Use only on a trusted LAN. Traffic uses HTTP and some vLLM routes do not require a key.</p>
+    <label class="choice" hidden><input type="checkbox" name="network" value="${esc(state.network)}">
+      <span>Also join the Open WebUI network<small>${esc(state.network)}</small></span></label>
+    <p class="hint connection-note" hidden></p>
+    <div id="key-field" hidden>
+      <div class="key-row">
+        <label class="field">vLLM API key
+          <input type="password" name="apiKey" autocomplete="new-password" minlength="16" maxlength="256" pattern="[!-~]{16,256}"
+            title="Use 16–256 printable ASCII characters without spaces." disabled>
+        </label>
+        <button class="secondary generate-key" type="button">Generate</button>
+        <button class="icon copy-key" type="button" aria-label="Copy new key" title="Copy new key" disabled>${icon('copy',17)}</button>
+      </div>
+      <p class="hint key-note" role="status"></p>
+    </div>
+    ${!state.lan_ip ? '<p class="hint">Start Switch in LAN mode to publish a LAN endpoint.</p>' : ''}
+    ${!state.network ? '<p class="hint">Open WebUI needs a running container on a shared Docker network.</p>' : ''}
+  </section>`;
+}
+
+function setupAccess(form, model) {
+  const {access, network, apiKey, port} = form.elements;
+  if (!access) return () => false;
+  const lan = state.lan_ip;
+  const automatic = state.registration?.connected;
+  const panel = form.querySelector('.api-access');
+  const note = panel.querySelector('.key-note');
+  const copy = panel.querySelector('.copy-key');
+  let alsoJoin = !!model?.api_network;
+  network.oninput = () => alsoJoin = network.checked;
+  panel.querySelector('.generate-key').onclick = () => {
+    apiKey.value = 'sk-' + Array.from(crypto.getRandomValues(new Uint8Array(24)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
+    apiKey.dispatchEvent(new Event('input', {bubbles:true}));
+    copy.focus();
+  };
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(apiKey.value);
+      note.textContent = 'Key copied. Save it before closing this dialog.';
+    } catch {
+      apiKey.type = 'text';
+      apiKey.select();
+      note.textContent = 'Copy the selected key manually.';
+      apiKey.onblur = () => apiKey.type = 'password';
+    }
+  };
+  return () => {
+    const local = access.value === 'local';
+    const onLan = access.value === 'lan';
+    const share = access.value === 'webui' || (onLan && alsoJoin);
+    const address = onLan ? lan : '127.0.0.1';
+    const unavailable = !address || (share && !network.value);
+    access.setCustomValidity(unavailable ? 'Select an available access mode.' : '');
+    network.closest('label').hidden = !onLan || (!network.value && !model?.api_network);
+    network.checked = share;
+    network.disabled = !share && !onLan;
+    panel.querySelector('.lan-note').hidden = !onLan;
+    const name = model?.name || form.elements.namedItem('name')?.value || 'container';
+    const hostURL = `http://${address}:${port.value || 'port'}/v1`;
+    const internalURL = `http://${name}:8000/v1`;
+    panel.querySelector('.endpoint-preview').textContent = unavailable ? 'Access mode unavailable' :
+      (access.value === 'webui' ? internalURL : hostURL);
+    const connection = panel.querySelector('.connection-note');
+    connection.hidden = false;
+    if (share && !network.value) {
+      connection.textContent = 'Restore the Open WebUI network or choose access without it.';
+    } else if (share) {
+      connection.textContent = (onLan ? `Open WebUI uses ${internalURL}. ` : `Host access stays at ${hostURL}. `) +
+        (automatic ? 'Switch registers this model on start.' : 'Add the internal URL and key to Open WebUI manually.');
+    } else if (model?.api_network || (local && model?.has_key)) {
+      connection.textContent = (local ? 'This removes the model’s API key. ' : '') +
+        (model.api_network ? 'The model will leave the Open WebUI network. Existing providers stay configured.' : '');
+    } else connection.hidden = true;
+    panel.querySelector('#key-field').hidden = apiKey.disabled = local;
+    if (local) apiKey.value = '';
+    apiKey.required = !local && !model?.has_key && (onLan || !automatic);
+    apiKey.placeholder = model?.has_key ? 'Keep current key' :
+      apiKey.required ? 'At least 16 characters' : 'Generate on save';
+    copy.disabled = !apiKey.value;
+    note.textContent = apiKey.value ? 'Copy the new key before saving. Switch won’t show it again.' +
+      (share && model?.has_key ? ' Update the key in any existing Open WebUI connection.' : '') :
+      model?.has_key ? 'Leave blank to keep the current key.' :
+      apiKey.required ? 'Enter or generate a key for API clients.' : 'Leave blank to generate a private key for Open WebUI.';
+    return model && (access.value !== model.access || !!model.api_network !== share ||
+      (share && network.value !== model.api_network) || !!apiKey.value || address !== model.endpoint?.[0]);
+  };
+}
+
+function modelSettings(images, port, model) {
+  const compose = !!model?.compose_service;
+  const percentage = model ? Math.round(model.budget * 100) || '' : 30;
+  return `${compose ? '' : `<label class="field">Local image<select name="image">
+      ${images.map(i => `<option ${i === model?.image ? 'selected' : ''}>${esc(i)}</option>`).join('')}
+    </select></label>`}
+    <div class="pair">
+      <label class="field">Memory budget (%)<input type="number" name="budget" value="${percentage}" min="1" max="100" required></label>
+      ${compose ? '' : `<label class="field">Host port<input type="number" name="port" value="${port}" min="1024" max="65535" required></label>`}
+    </div>
+    <p class="hint budget-hint" aria-live="polite"><strong></strong> for weights, runtime and KV cache.</p>
+    <label class="field">Context window (tokens)<input type="number" name="context" value="${model ? model.context ?? '' : 32768}" min="128" max="2097152" required></label>
+    ${compose ? '' : apiFields(model)}`;
+}
+
+function trackSettings(form, model) {
+  const {budget:input, port} = form.elements;
+  const hint = form.querySelector('.budget-hint strong');
+  const updateAccess = setupAccess(form, model);
+  const update = () => {
+    const accessChanged = updateAccess();
+    const amount = input.validity.valid && budget({budget:input.valueAsNumber / 100});
+    hint.textContent = amount ? size(amount) : 'Budget';
+    if (port) {
+      const taken = state.models.some(m => m.id !== model?.id && m.endpoint?.[1] === port.valueAsNumber);
+      port.setCustomValidity(taken ? 'This port belongs to another model.' : '');
+    }
+    if (model) {
+      const {image, repo, context} = form.elements;
+      form.querySelector('[type=submit]').disabled = !accessChanged &&
+        input.valueAsNumber === Math.round(model.budget * 100) && context.valueAsNumber === model.context &&
+        (!port || port.valueAsNumber === model.endpoint?.[1]) &&
+        (!image || image.value === model.image) && (!repo || repo.value.trim() === model.repo);
+    }
+  };
+  form.addEventListener('input', update);
+  update();
+}
+
+function readSettings(form) {
+  const data = Object.fromEntries(form);
+  for (const k of ['port','budget','context']) if (k in data) data[k] = Number(data[k]);
+  if (data.repo) data.repo = data.repo.trim();
+  return data;
+}
+
+async function editModel(m) {
+  const compose = !!m.compose_service;
+  let images = [];
+  if (!compose) {
+    popup('Edit model', '<p>Looking for local vLLM images…</p>');
+    const loading = modal.querySelector('form');
+    images = (await request('images')).images;
+    if (!modal.open || !modal.contains(loading)) return;
+    if (!images.includes(m.image)) images.unshift(m.image);
+  }
+  popup('Edit model', `<p><strong>${esc(m.name)}</strong>${compose ? ` · ${esc(m.repo)}` : ''}</p>
+    ${compose ? '' : `<label class="field">Hugging Face model ID
+      <input name="repo" required maxlength="193" value="${esc(m.repo)}" autocomplete="off" ${m.lora_rank ? 'readonly' : ''}>
+      ${m.lora_rank ? '<span class="hint">Startup adapters require the original base model.</span>' : ''}</label>`}
+    ${modelSettings(images, m.endpoint?.[1] ?? '', m)}
+    <p class="hint model-note">${compose ? `Switch updates service <strong>${esc(m.compose_service)}</strong> in Compose.` :
+      'Switch keeps the served ID and startup adapters.'}
+      Saving replaces the stopped container. Cached weights stay on disk. Files saved only inside the container are lost.</p>
+    <p class="warning" role="alert"></p>
+    ${actions(compose ? 'Review changes' : 'Save changes')}`, async fields => {
+    const data = {action:compose ? 'edit_compose' : 'edit', id:m.id, ...readSettings(fields)};
+    if (!compose) return submit(data);
+    const button = form.querySelector('[type=submit]');
+    button.disabled = true;
+    button.textContent = 'Checking…';
+    try {
+      const confirmation = await request('models/preview', data);
+      if (!modal.open || !modal.contains(form)) return;
+      popup('Save Compose changes?', `<p>Back up the Compose file and recreate <strong>${esc(m.name)}</strong>. It will stay stopped.</p>
+        <dl><div><dt>Memory budget</dt><dd>${m.budget ? percent(m.budget) : 'Default'} → ${data.budget}%</dd></div>
+        <div><dt>Context window</dt><dd>${m.context?.toLocaleString() || 'Auto'} → ${data.context.toLocaleString()}</dd></div></dl>
+        ${confirmation.keepEnvironment ? '<p class="hint">Pending environment edits will stay in Compose. The container will keep its current settings.</p>' : ''}
+        ${actions('Save changes')}`, () => submit({...data, confirmation}));
+    } catch (e) {
+      form.querySelector('[role=alert]').textContent = e.message;
+      button.disabled = false;
+      button.textContent = 'Review changes';
+    }
+  });
+  const form = modal.querySelector('form');
+  trackSettings(form, m);
+  form.elements.budget.focus();
+}
+
+async function deleteModel(m) {
+  const data = {action:m.compose_service ? 'delete_compose' : 'delete', id:m.id};
+  if (m.compose_service) {
+    popup('Delete model', '<p>Checking Compose dependencies…</p>');
+    const loading = modal.querySelector('form');
+    data.confirmation = await request('models/preview', data);
+    if (!modal.open || !modal.contains(loading)) return;
+  }
+  popup('Delete model?', `<p>Remove <strong>${esc(m.repo)}</strong> from Switch and delete its stopped container.</p>
+    ${m.compose_service ? `<p class="warning">This also removes service <strong>${esc(m.compose_service)}</strong> from your Compose file. Switch saves a backup first.</p>` : ''}
+    <p>Cached weights, mounted files and Docker images stay on disk. Any Open WebUI connection stays configured.</p>
+    <p class="warning">Files stored only inside the container will be lost.</p>
+    <label class="field">Type <strong>${esc(m.name)}</strong> to confirm
+      <input name="confirmName" required autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    ${actions('Delete model','danger')}`, fields => {
+    const confirmName = fields.get('confirmName');
+    if (confirmName === m.name) submit({...data, confirmName});
+  });
+  const input = modal.querySelector('[name=confirmName]');
+  const button = modal.querySelector('[type=submit]');
+  button.disabled = true;
+  input.oninput = () => button.disabled = input.value !== m.name;
+  input.focus();
+}
+
 async function add() {
   popup('Add model', '<p>Looking for local vLLM images…</p>');
   const {images} = await request('images');
@@ -621,38 +970,21 @@ async function add() {
   if (!images.length) return popup('Add model', '<p>No local vllm/vllm-openai images found. Install a tagged image in Docker to create a container.</p>');
   let port = 8000;
   while (state.models.some(m => m.endpoint?.[1] === port)) port++;
-  const automatic = state.registration?.connected;
   popup('Add model', `<p>Create a stopped vLLM container. Weights download on first start.</p>
     <label class="field">Hugging Face model ID<input name="repo" required maxlength="193" placeholder="owner/model" autocomplete="off"></label>
     <label class="field">Container name<input name="name" required maxlength="63" pattern="[a-z0-9][a-z0-9_\\-]*" placeholder="vllm-model"></label>
-    <label class="field">Local image<select name="image">${images.map(i => `<option>${esc(i)}</option>`).join('')}</select></label>
-    <div class="pair">
-      <label class="field">Memory budget (%)<input type="number" name="budget" value="30" min="1" max="100" required></label>
-      <label class="field">Host port<input type="number" name="port" value="${port}" min="1024" max="65535" required></label>
-    </div>
-    <label class="field">Context window (tokens)<input type="number" name="context" value="32768" min="128" max="2097152" required></label>
+    ${modelSettings(images, port)}
     ${adapterFields}
     <button type="button" class="secondary" id="add-adapter">${icon('plus',16)}Add LoRA adapter</button>
     <p class="hint adapter-note">These adapters load at every start and can increase memory use. Only use sources you trust.</p>
-    ${state.network ? `<label class="choice"><input name="network" type="checkbox" value="${esc(state.network)}" ${automatic ? 'checked' : ''}>
-      <span>${automatic ? 'Register in Open WebUI on start' : 'Join the Open WebUI network'}<small>${esc(state.network)}</small></span></label>
-      <label id="key-field" class="field" ${automatic ? '' : 'hidden'}>New vLLM API key${automatic ? ' (optional)' : ''}
-        <input type="password" name="apiKey" autocomplete="new-password" minlength="16" maxlength="256" ${automatic ? 'placeholder="Generate automatically"' : 'placeholder="At least 16 characters" disabled required'}>
-        <span class="hint">${automatic ? 'Switch will send this model’s key directly to Open WebUI.' : 'Use this key when adding the endpoint from Model details to Open WebUI.'}</span>
-      </label>` : ''}
-    ${state.registration && !automatic ? '<p class="hint">Connect Open WebUI in Settings to register new models automatically.</p>' : ''}
-    <p class="hint">For public safetensors models. The host port binds to 127.0.0.1. Existing Docker containers are detected automatically.</p>
+    ${state.registration && !state.registration.connected ? '<p class="hint">Connect Open WebUI in Settings to register new models automatically.</p>' : ''}
+    <p class="hint">For public safetensors models. Existing Docker containers are detected automatically.</p>
     ${actions('Add model')}`, form => {
-    const data = Object.fromEntries(form);
-    data.adapters = readAdapters();
-    for (const k of ['port','budget','context']) data[k] = Number(data[k]);
-    submit({action:'create',...data});
+    submit({action:'create', ...readSettings(form), adapters:readAdapters()});
   });
+  trackSettings(modal.querySelector('form'));
   const inputs = modal.querySelector('form').elements;
   const readAdapters = adapterPicker(modal.querySelector('form'));
-  if (inputs.network) inputs.network.onchange = () => {
-    $('#key-field').hidden = inputs.apiKey.disabled = !inputs.network.checked;
-  };
   let typed = false;
   inputs.namedItem('name').oninput = () => typed = true;
   inputs.repo.oninput = e => {
@@ -684,6 +1016,10 @@ document.addEventListener('click', async e => {
       case 'dismiss': $('#toast').hidden = true; break;
       case 'more': toggleMenu(btn, m); break;
       case 'details': showDetails(m); break;
+      case 'variants': variants(m); break;
+      case 'family': editFamily(m); break;
+      case 'edit': await editModel(m); break;
+      case 'delete': await deleteModel(m); break;
       case 'stop': stopModel(m); break;
       case 'start': startModel(m); break;
       case 'switch': switchModel(m); break;
@@ -725,7 +1061,7 @@ modal.addEventListener('click', e => {
   if (e.target === modal && !modal.matches(':hover')) modal.close();
 });
 modal.addEventListener('close', () => {
-  for (const field of modal.querySelectorAll('input[type=password]')) field.value = '';
+  for (const field of modal.querySelectorAll('input[type=password], [name=apiKey]')) field.value = '';
 });
 document.addEventListener('visibilitychange', () => document.hidden ? clearTimeout(poll) : refresh());
 small.addEventListener('change', () => state && showHardware(state.gpu));

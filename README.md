@@ -41,9 +41,9 @@ Edit `~/.config/model-webui/service.env` on the Docker host. Put only service se
 | `SWITCH_LAN` | Required. Use the host's LAN address **with its subnet prefix**, for example `192.168.1.50/24`. Only clients in that subnet and on loopback can connect. |
 | `PORT` | Dashboard port. Defaults to `3030`. |
 | `OPEN_WEBUI_CONTAINER` | Optional. Set the exact Docker container name to enable Open WebUI registration. |
-| `VLLM_CONTAINERS` | Optional. A comma-separated list of exact names restricts management to those containers, permits custom images and disables **Add model**. |
+| `VLLM_CONTAINERS` | Optional. A comma-separated list of exact names restricts management to those containers, permits custom images and disables creation, replacement and deletion of standalone containers. |
 | `VLLM_ADAPTERS_DIR` | Optional. Absolute path to a trusted directory of local LoRA adapters on the Docker host. |
-| `VLLM_COMPOSE_FILE` | Optional. Absolute path to one trusted Compose file. Allows signed-in administrators to add startup LoRAs to its model services. |
+| `VLLM_COMPOSE_FILE` | Optional. Absolute path to one trusted Compose file. Allows signed-in administrators to edit model limits, add startup LoRAs and delete eligible model services. |
 
 ### 2. Start the service and sign in
 
@@ -68,13 +68,49 @@ The first start generates a self-signed certificate. Before entering credentials
 | **Switch** | Choose which running models to stop before loading the target. |
 | **Serve only** | Stop selected peers while the current model keeps serving. |
 | **Stop** | Release memory and preserve the container and its settings. |
+| **⋯ → Edit model** | Change a stopped or failed model's settings. The replacement stays stopped until you start it. |
+| **⋯ → Delete model** | Type the container name to remove one stopped or failed model. Cached weights stay on disk. |
 | **Sleep / Wake** | Offload or restore weights on a server with [sleep mode](https://docs.vllm.ai/en/stable/features/sleep_mode/) enabled. |
 | **Weights** | Choose the base model or an advertised [LoRA adapter](https://docs.vllm.ai/en/stable/features/lora/) for new chats opened from this browser. |
 | **+ LoRA** | Review and save a startup adapter for an existing Compose model. |
 
-**Add model** creates a stopped container. Choose a local `vllm/vllm-openai` image tag, a public Hugging Face model ID, a context limit and a memory budget. First start downloads safetensors to the `model-webui-cache` Docker volume. New servers use all GPUs, 8 GiB of shared memory and a loopback host port. Switch leaves remote model code disabled. For gated models or custom arguments, create the container separately and let Switch discover it.
+**Add model** creates a stopped container. Choose a local `vllm/vllm-openai` image tag, a public Hugging Face model ID, a context limit, a memory budget and API access. First start downloads safetensors to the `model-webui-cache` Docker volume. New servers use all GPUs and 8 GiB of shared memory. Switch leaves remote model code disabled. For gated models or custom arguments, create the container separately and let Switch discover it.
 
 **Weights** uses the IDs returned by `/v1/models`. It leaves existing chats and other API clients alone. To change the base checkpoint, switch containers. **Sleep** requires `--enable-sleep-mode` and a working `/is_sleeping` endpoint. Keep [vLLM development endpoints](https://docs.vllm.ai/en/stable/usage/security/) private. Switch never enables them.
+
+### Choose API access
+
+Use **Add model** or **⋯ → Edit model** for a stopped or failed Switch container. The preview updates as you change the access mode or host port. Open **⋯ → Model details** to copy the saved endpoint.
+
+| API access | How clients connect |
+| --- | --- |
+| **Localhost only** | Switch publishes the host port on `127.0.0.1`. Choosing this mode removes the model key and disconnects the container from the Open WebUI network. |
+| **LAN with API key** | Switch publishes the port on the private IPv4 address configured with `--lan` (`SWITCH_LAN` in the service). Enter or generate a vLLM key. Check **Also join the Open WebUI network** to use both endpoints. |
+| **Open WebUI network** | Open WebUI uses `http://<container-name>:8000/v1` on its shared Docker network. The published host port stays on `127.0.0.1`. This is the default when registration is connected and the network is available. |
+
+LAN clients use `http://<LAN-IP>:<host-port>/v1` with the model's API key. Use a trusted network and restrict access to the published port. The dashboard's HTTPS and subnet checks cover the dashboard itself. The model endpoint uses HTTP, and [vLLM leaves some routes accessible without a key](https://docs.vllm.ai/en/stable/usage/security/#api-key-authentication-limitations).
+
+Use **Generate** and the copy button to save a new key before submitting. Switch stores it in the container environment and never displays saved keys. Leave the key field blank when editing to keep the current key in either keyed mode. Replacing a key requires updating existing clients and any existing Open WebUI connection. Switching away from a shared network leaves saved Open WebUI providers in place.
+
+### Edit or delete a model
+
+Select the variant you want to change, then open its **⋯** menu. Stop a running model first. A failed model is already stopped. Both actions remove the old container's writable layer, including files stored only inside it. Docker images, mounted data, adapters and cached weights are kept. Deletion leaves any Open WebUI connection in place.
+
+**Models added in Switch** support editing API access, memory budget, context window, host port, installed image and Hugging Face model ID. Startup adapters pin their base model. Switch keeps the container name, served ID and startup adapters. Saving stages a replacement before removing the old container. Choose **Start** when ready to load the new settings.
+
+The memory estimate includes the weights, runtime and KV cache. For example, on a machine with 121.7 GiB of unified memory, 15% sets an 18.3 GiB budget. Actual usage and the context length that fits depend on the model.
+
+**Models in the trusted Compose file** require dashboard login. Edit the memory and context limits using existing literal values for `--gpu-memory-utilization` and `--max-model-len`, with each argument on its own line. Review the changes before saving. Deleting a Compose model removes its service definition as well as its container. Switch refuses deletion if another service depends on it. It checks the rendered configuration and saves the previous file at `~/.config/model-webui/compose.previous.yaml` before writing. Each change replaces that private backup.
+
+Manage other containers in their original Docker or Compose configuration. Switch leaves edit and delete unavailable for auto-remove containers.
+
+### Model families
+
+Models named `Qwen4-8B`, `Qwen4-35B-FP8` and `Qwen4-35B-AWQ` share a **Qwen4** card. Switch looks for common size and quantization markers in the model path or repository name, then the served name. Each variant needs its own discovered container. A single model keeps its usual card.
+
+Open **Variants** at the top of the card to see each container's status and memory budget. Selecting one shows its controls without changing what runs. The card initially shows a serving variant when available. Choose **Start** to run another alongside it, or **Switch** to replace it. When another variant is serving and can be stopped, **Switch** preselects only serving variants in that family. Review the selection before confirming.
+
+Use **⋯ → Model family** to assign the same name to related containers or select **Show this model separately**. Clear the name and uncheck that option to restore automatic grouping. These preferences stay in this browser. Each variant keeps its own **Weights** selection for LoRA adapters.
 
 ### Load LoRA adapters
 
@@ -109,7 +145,7 @@ Registration is optional. It requires the authenticated LAN service, `OPEN_WEBUI
 
 1. In Open WebUI, obtain an administrator [API key](https://docs.openwebui.com/reference/api/). If endpoint restrictions are enabled, allow GET `/openai/config`, GET `/api/models`, POST `/openai/verify` and POST `/openai/config/update`.
 2. In Switch, open **Settings → Open WebUI registration → Connect**. Enter the key. Connecting checks access and leaves existing providers unchanged.
-3. In **Add model**, keep **Register in Open WebUI on start** checked. Switch joins the shared network and generates a separate vLLM key if you leave the field blank. The model key is stored in the container environment.
+3. In **Add model** or **Edit model**, choose **Open WebUI network**. For a new connection Switch generates a separate vLLM key if you leave the field blank. For LAN access as well, choose **LAN with API key**, provide a key and check **Also join the Open WebUI network**.
 4. Start the model. Once ready, Switch asks Open WebUI to verify the model ID, adds an OpenAI-compatible provider and refreshes the model list.
 
 After a start, wake or switch, Switch refreshes Open WebUI's model list for matching connections, including existing Compose containers. This lets API clients resume chats without opening the Open WebUI model picker first. Starting a Compose container alone never creates a provider. If you start a server outside Switch, refresh the model list in Open WebUI before retrying a missing model.
@@ -118,7 +154,7 @@ Use **⋯ → Register in Open WebUI** to retry or register an existing running 
 
 If the Open WebUI container ID changes, reconnect with **Manage → Replace key**. **Disconnect and forget key** removes the saved administrator key. Existing providers remain configured. Revoke the key separately in Open WebUI if needed.
 
-For manual setup, select **Join the Open WebUI network**, supply your own vLLM key and add the **Open WebUI API** URL from **Model details** to Open WebUI with that key.
+For manual setup, select **Open WebUI network**, supply your own vLLM key and add the **Open WebUI API** URL from **Model details** to Open WebUI with that key.
 
 ## Maintenance
 
@@ -135,9 +171,11 @@ Run the unit tests with Python and OpenSSL. They require no GPU or Docker daemon
 python3 -m unittest discover -s tests -v
 ```
 
-Optional browser tests use Python Playwright, Chromium and a local `node:22-bookworm-slim` image. They create disposable Docker containers and use no model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
+Optional browser tests use Python Playwright and Chromium. The family test uses a simulated inventory and needs no Docker daemon. The other tests use a local `node:22-bookworm-slim` image and disposable Docker containers without model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
 
 ```sh
+python3 tests/families_smoke.py
+python3 tests/manage_smoke.py
 python3 tests/docker_smoke.py
 python3 tests/compose_smoke.py
 python3 tests/registration_smoke.py "$(docker inspect -f '{{.Image}}' open-webui)" --browser

@@ -20,6 +20,7 @@ class Operations:
     def __init__(self, path: Path, startup_timeout=900, registration=None):
         self.path = path
         self.registration = registration
+        self.lan_ip = None
         self.timeout = startup_timeout
         self.lock = threading.Lock()
         self.cancel = threading.Event()
@@ -35,6 +36,7 @@ class Operations:
                 "job": self.job and self.job.copy(),
                 "history": self.history[:50],
                 "registration": self.registration.status() if self.registration else None,
+                "lan_ip": self.lan_ip,
             }
 
     def submit(self, data):
@@ -103,14 +105,27 @@ class Operations:
                 return compose_lora.Plan(model, data.get("adapter")).preview
         raise Problem("The model is no longer available. Refresh and retry.")
 
+    @staticmethod
+    def model_preview(data):
+        if data.get("action") not in ("edit_compose", "delete_compose"):
+            raise Problem("Unknown Compose action.")
+        for model in runtime.discover(probe=False)[0]:
+            if model.id == data.get("id"):
+                return compose_lora.ModelPlan(model, data).preview
+        raise Problem("The model is no longer available. Refresh and retry.")
+
     def run(self, data):
         action = data.get("action")
         connected = self.registration and self.registration.status()["connected"]
         if action == "create":
             self.progress("Creating a stopped container…")
-            name = runtime.create(data, registration=bool(connected))
+            name = runtime.create(data, registration=bool(connected), lan_ip=self.lan_ip)
             return f"Added {name}. Start it to load the weights."
         if action not in (
+            "edit",
+            "delete",
+            "edit_compose",
+            "delete_compose",
             "start",
             "stop",
             "switch",
@@ -139,6 +154,25 @@ class Operations:
         ):
             raise Problem("The selected models changed. Review the switch and retry.")
         model = models[target]
+        if action in ("delete", "delete_compose") and data.get("confirmName") != model.name:
+            raise Problem("Confirm the exact container name before deleting it.")
+        if action in ("edit_compose", "delete_compose"):
+            self.progress(f"Checking {model.title} in Compose…")
+            return compose_lora.ModelPlan(model, data).apply(self, data.get("confirmation"))
+        if action == "edit":
+            self.progress(f"Updating {model.title}…")
+            runtime.create(
+                {**data, "name": model.name},
+                previous=model,
+                registration=bool(connected),
+                lan_ip=self.lan_ip,
+            )
+            return f"Updated {model.name}. Start it to use the new settings."
+        if action == "delete":
+            self.progress(f"Deleting {model.title}…")
+            runtime.check_managed(model)
+            runtime.docker("rm", model.id, timeout=30)
+            return f"Deleted {model.name}. Cached weights and mounted files kept."
         if action == "save_lora":
             self.check_idle(model)
             self.progress(f"Checking {model.title} and the adapter…")

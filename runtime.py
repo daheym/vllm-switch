@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -198,6 +199,7 @@ class Model:
     internal_url: str | None = None
     internal_urls: tuple[str, ...] = ()
     webui_network: str | None = None
+    api_network: str | None = None
     managed: bool = False
     started: str = ""
     restarts: int = 0
@@ -215,6 +217,11 @@ class Model:
         args = cfg["Cmd"] or []
         env = dict(s.split("=", 1) for s in cfg["Env"] or [] if "=" in s)
         name = c["Name"].lstrip("/")
+        labels = cfg.get("Labels") or {}
+        managed = labels.get("model-webui.created") == "true" and not any(
+            k.startswith("com.docker.compose.") for k in labels
+        )
+        mode = host["NetworkMode"]
         pos = args[2:] if args[:2] == ["vllm", "serve"] else args
         default_repo = (
             pos[0]
@@ -247,7 +254,8 @@ class Model:
             sleep_enabled="--enable-sleep-mode" in args,
             key=option(args, "--api-key", env.get("VLLM_API_KEY", "")),
             weights=[alias],
-            managed=(cfg.get("Labels") or {}).get("model-webui.created") == "true",
+            managed=managed,
+            api_network=mode if managed and mode not in ("bridge", "default") else None,
             started=state.get("StartedAt", ""),
             restarts=c.get("RestartCount", 0),
             lora_rank=int(rank or 0),
@@ -260,12 +268,20 @@ class Model:
                 for mount in c.get("Mounts", [])
             ),
             fixed_adapters=startup_adapters(args),
-            compose_service=compose_service(cfg.get("Labels") or {}),
+            compose_service=compose_service(labels),
         )
+
+    @property
+    def access(self):
+        if not self.managed:
+            return None
+        if self.endpoint and self.endpoint[0] != "127.0.0.1":
+            return "lan"
+        return "webui" if self.api_network else "local"
 
     def public(self):
         # Explicit fields keep future server-only configuration out of the browser.
-        return {
+        result = {
             key: getattr(self, key)
             for key in (
                 "id",
@@ -285,6 +301,8 @@ class Model:
                 "started",
                 "internal_url",
                 "managed",
+                "access",
+                "api_network",
                 "lora_rank",
                 "lora_runtime",
                 "lora_local",
@@ -293,6 +311,8 @@ class Model:
                 "compose_service",
             )
         }
+        result["has_key"] = bool(self.key)
+        return result
 
     @property
     def active(self):
@@ -385,6 +405,9 @@ class Model:
 
 IMAGE = "vllm/vllm-openai"
 WEBUI_IMAGE = "ghcr.io/open-webui/open-webui"
+LAN_NETWORKS = tuple(
+    ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 
 
 def inspect(*ids):
@@ -458,8 +481,68 @@ def images():
     )
 
 
-def create(data, *, registration=False):
-    """Create a stopped server. No user-supplied Docker flags or paths."""
+def validate_limits(budget, context):
+    if not (
+        type(budget) is int
+        and 1 <= budget <= 100
+        and type(context) is int
+        and 128 <= context <= 2097152
+    ):
+        raise Problem("Use 1–100% memory and a context of 128–2,097,152 tokens.")
+
+
+def server_command(repo, name, budget, context):
+    return [
+        repo,
+        "--served-model-name",
+        name,
+        "--gpu-memory-utilization",
+        str(budget),
+        "--max-model-len",
+        str(context),
+        "--load-format",
+        "safetensors",
+    ]
+
+
+def api_settings(data, *, lan_ip, network, registration, previous):
+    """Resolve the binding and key on the server. Never accept a client-supplied IP."""
+    # Older clients sent only a network on create and no access settings on edit.
+    default = previous.access if previous else ("webui" if data.get("network") else "local")
+    access = data.get("access", default)
+    if access not in ("local", "lan", "webui"):
+        raise Problem("Choose a supported API access mode.")
+    shared = data.get("network")
+    if previous and "access" not in data:
+        shared = previous.api_network
+    if access == "local":
+        if shared or data.get("apiKey"):
+            raise Problem("Localhost only cannot join a shared network or set an API key.")
+        return "127.0.0.1", None, ""
+    host = "127.0.0.1"
+    if access == "lan":
+        try:
+            address = ipaddress.IPv4Address(lan_ip)
+        except ValueError:
+            address = None
+        if not address or not any(address in net for net in LAN_NETWORKS):
+            raise Problem("LAN access requires the dashboard's private LAN address.")
+        host = str(address)
+    if (access == "webui" or shared) and (not network or shared != network):
+        raise Problem("The Open WebUI network changed. Refresh and retry.")
+    key = data.get("apiKey", "")
+    if key == "":
+        if previous and previous.key:
+            key = previous.key
+        elif access == "webui" and registration:
+            key = "sk-" + secrets.token_urlsafe(32)
+    if not isinstance(key, str) or not re.fullmatch(r"[!-~]{16,256}", key):
+        raise Problem("Enter a vLLM API key with 16–256 printable characters and no spaces.")
+    return host, shared or None, key
+
+
+def create(data, *, registration=False, previous=None, lan_ip=None):
+    """Create a stopped server, optionally replacing a verified Switch container."""
     import adapters
 
     if os.environ.get("VLLM_CONTAINERS"):
@@ -476,61 +559,121 @@ def create(data, *, registration=False):
         raise Problem(
             "Choose a lowercase container name with letters, digits, hyphens or underscores."
         )
-    if not (
-        type(port) is int
-        and 1024 <= port <= 65535
-        and type(budget) is int
-        and 1 <= budget <= 100
-        and type(context) is int
-        and 128 <= context <= 2097152
-    ):
-        raise Problem("Check the port, memory percentage and context length.")
+    validate_limits(budget, context)
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise Problem("Choose a host port between 1024 and 65535.")
     if image not in images():
         raise Problem("Select an installed vLLM image.")
     models, _, network = discover(probe=False)
-    if any(m.endpoint and m.endpoint[1] == port for m in models):
+    if any(
+        m.endpoint and m.endpoint[1] == port and (not previous or m.id != previous.id)
+        for m in models
+    ):
         raise Problem("Choose a port that is not already assigned to another model.")
-    extra, env = [], None
-    if data.get("network"):
-        if not network or network != data["network"]:
-            raise Problem("The Open WebUI network changed. Refresh and retry.")
-        key = data.get("apiKey")
-        if registration and not key:
-            key = "sk-" + secrets.token_urlsafe(32)
-        if not isinstance(key, str) or not re.fullmatch(r"[!-~]{16,256}", key):
-            raise Problem("Enter a vLLM API key with 16–256 printable characters and no spaces.")
-        extra = ["--network", network, "--env", "VLLM_API_KEY"]
-        env = dict(os.environ, VLLM_API_KEY=key)
-    mounts, modules = adapters.startup(data.get("adapters", []), repo, name)
-    docker(
+    host, shared, key = api_settings(
+        data, lan_ip=lan_ip, network=network, registration=registration, previous=previous
+    )
+    if previous:
+        info = check_managed(previous)
+        if name != previous.name or previous.alias != name:
+            raise Problem("The container name and served ID must stay the same.")
+        if (
+            previous.repo == repo
+            and previous.image == image
+            and previous.context == context
+            and previous.budget == budget / 100
+            and previous.endpoint == (host, port)
+            and previous.api_network == shared
+            and previous.key == key
+        ):
+            raise Problem("Change a model setting before saving.")
+        if (
+            image == previous.image
+            and docker("image", "inspect", "-f", "{{.Id}}", image) != info["Image"]
+        ):
+            raise Problem("The local image tag changed. Restore it or choose another image.")
+        args = info["Config"]["Cmd"]
+        original = server_command(previous.repo, name, previous.budget, previous.context)
+        if args[: len(original)] != original:
+            raise Problem("The existing command differs from Switch’s settings. Check Docker.")
+        if set(info["NetworkSettings"]["Networks"]) != {previous.api_network or "bridge"}:
+            raise Problem("The container network changed. Check Docker before editing.")
+        if previous.fixed_adapters and repo != previous.repo:
+            raise Problem("Keep the original base model for its startup adapters.")
+        mounts, modules = adapters.preserve_startup(args[len(original) :], info.get("Mounts", []))
+    else:
+        mounts, modules = adapters.startup(data.get("adapters", []), repo, name)
+    args = [
         "create",
         "--pull=never",
         "--name",
-        name,
+        name if not previous else "switch-new-" + secrets.token_hex(8),
         "--gpus",
         "all",
         "--shm-size",
         "8g",
         "--publish",
-        f"127.0.0.1:{port}:8000",
+        f"{host}:{port}:8000",
         "--volume",
         "model-webui-cache:/root/.cache/huggingface",
         "--label",
         "model-webui.created=true",
         *mounts,
-        *extra,
+        *(["--network", shared] if shared else []),
+        *(["--env", "VLLM_API_KEY"] if key else []),
         image,
-        repo,
-        "--served-model-name",
-        name,
-        "--gpu-memory-utilization",
-        str(budget / 100),
-        "--max-model-len",
-        str(context),
-        "--load-format",
-        "safetensors",
+        *server_command(repo, name, budget / 100, context),
         *modules,
-        timeout=30,
-        env=env,
-    )
+    ]
+    env = dict(os.environ, VLLM_API_KEY=key) if key else None
+    ident = docker(*args, timeout=30, env=env)
+    if previous:
+        replace_managed(previous, ident)
     return name
+
+
+def check_managed(model):
+    """Recheck the exact target before changing its name or removing it."""
+    if os.environ.get("VLLM_CONTAINERS") or not model.managed or model.compose_service:
+        raise Problem("Only models created by Switch can be changed here.")
+    if model.ephemeral or model.status not in ("stopped", "failed"):
+        raise Problem("Stop the model before editing or deleting it.")
+    info = inspect(model.id)[0]
+    current = Model.from_docker(info)
+    if (
+        current.id != model.id
+        or current.name != model.name
+        or not current.managed
+        or current.ephemeral
+        or current.status != model.status
+        or current.started != model.started
+    ):
+        raise Problem("The container changed. Refresh and retry.")
+    return info
+
+
+def replace_managed(model, replacement):
+    """Stage before swapping names. Never force-remove or remove volumes."""
+    backup = "switch-old-" + secrets.token_hex(8)
+    renamed = False
+    try:
+        check_managed(model)
+        docker("rename", model.id, backup)
+        renamed = True
+        docker("rename", replacement, model.name)
+    except CommandTimeout:
+        raise Problem(
+            "Docker timed out during replacement. Check both containers before retrying."
+        ) from None
+    except Problem as error:
+        try:
+            if renamed:
+                docker("rename", model.id, model.name)
+            docker("rm", replacement, timeout=30)
+        except Problem:
+            raise Problem("Could not finish recovery. Check both containers in Docker.") from None
+        raise Problem(f"{error} Original container kept.") from None
+    try:
+        docker("rm", model.id, timeout=30)
+    except Problem:
+        raise Problem(f"Changes saved. Check the previous container {backup} in Docker.") from None

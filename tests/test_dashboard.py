@@ -212,12 +212,18 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual(get("/api/state", {**local, "Origin": "http://example.org"}), 403)
                 self.assertEqual(get("/.data/history.json", local), 404)
                 self.assertEqual(get("/../server.py", local), 404)
-                for path in ("/api/adapters/preview", "/api/action"):
+                for path, action in (
+                    ("/api/adapters/preview", "save_lora"),
+                    ("/api/models/preview", "delete_compose"),
+                    ("/api/action", "save_lora"),
+                    ("/api/action", "edit_compose"),
+                    ("/api/action", "delete_compose"),
+                ):
                     client = HTTPConnection(*http.server_address, timeout=2)
                     client.request(
                         "POST",
                         path,
-                        json.dumps({"action": "save_lora"}),
+                        json.dumps({"action": action}),
                         headers={**local, "Content-Type": "application/json"},
                     )
                     self.assertEqual(client.getresponse().status, 403)

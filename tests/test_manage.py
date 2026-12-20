@@ -1,0 +1,359 @@
+"""Model edits must preserve private settings and only affect the intended container."""
+
+import json
+import os
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import call, patch
+
+import adapters
+import compose_lora
+import runtime
+from operations import Operations
+from runtime import Model, Problem
+
+
+class ManagedTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = patch.dict(os.environ, VLLM_CONTAINERS="", VLLM_ADAPTERS_DIR=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.ops = Operations(self.root / "history.json")
+        self.ops.job = {"id": 1}
+        image = "vllm/vllm-openai:local"
+        self.info = {
+            "Id": "old",
+            "Name": "/example",
+            "Image": "sha256:local",
+            "State": {"Status": "exited", "ExitCode": 1, "StartedAt": "a"},
+            "Config": {
+                "Image": image,
+                "Cmd": runtime.server_command("org/model", "example", 0.3, 128000),
+                "Env": ["VLLM_API_KEY=private-key-for-webui"],
+                "Labels": {"model-webui.created": "true"},
+            },
+            "HostConfig": {
+                "NetworkMode": "webui",
+                "AutoRemove": False,
+                "PortBindings": {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8002"}]},
+            },
+            "NetworkSettings": {"Networks": {"webui": {}}},
+        }
+        self.model = Model.from_docker(self.info)
+        self.edit = {
+            "action": "edit",
+            "id": "old",
+            "repo": "org/model",
+            "image": image,
+            "port": 8002,
+            "budget": 15,
+            "context": 128000,
+        }
+        self.delete = {"action": "delete", "id": "old", "confirmName": "example"}
+        self.models = [self.model]
+        self.slots = {}
+        for name, result in (
+            ("discover", (self.models, None, "webui")),
+            ("images", [image]),
+            ("inspect", [self.info]),
+            ("docker", None),
+        ):
+            ctx = patch.object(runtime, name, return_value=result)
+            self.slots[name] = ctx.start()
+            self.addCleanup(ctx.stop)
+        self.docker = self.slots["docker"]
+
+    def test_edit_preserves_identity_network_key_and_modules(self):
+        folder = self.root / "demo" / "vllm"
+        folder.mkdir(parents=True)
+        (folder / "adapter_config.json").write_text('{"r":8,"peft_type":"LORA"}')
+        (folder / "adapter_model.safetensors").write_bytes(b"fixture")
+        modules = [
+            "--enable-lora",
+            "--max-lora-rank",
+            "8",
+            "--max-loras",
+            "2",
+            "--lora-modules",
+            "demo=/adapters/demo",
+            "remote=org/remote",
+        ]
+        self.info["Config"]["Cmd"].extend(modules)
+        self.info["Mounts"] = [
+            {
+                "Type": "bind",
+                "Source": str(folder),
+                "Destination": "/adapters/demo",
+                "RW": False,
+            }
+        ]
+        self.models[:] = [Model.from_docker(self.info)]
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        with patch("adapters.hub_json") as fetch:
+            result = self.ops.run(self.edit)
+            fetch.assert_not_called()
+        self.assertIn("Updated example", result)
+        self.assertNotIn("private-key", result + json.dumps(self.models[0].public()))
+        args = self.docker.call_args_list[1].args
+        self.assertIn("127.0.0.1:8002:8000", args)
+        self.assertIn("model-webui-cache:/root/.cache/huggingface", args)
+        self.assertIn(f"type=bind,src={folder},dst=/adapters/demo,readonly", args)
+        self.assertEqual(list(args[-len(modules) :]), modules)
+        self.assertEqual(runtime.option(args, "--network"), "webui")
+        self.assertEqual(runtime.option(args, "--served-model-name"), "example")
+        self.assertEqual(runtime.option(args, "--gpu-memory-utilization"), "0.15")
+        self.assertEqual(
+            self.docker.call_args_list[1].kwargs["env"]["VLLM_API_KEY"],
+            "private-key-for-webui",
+        )
+        self.assertNotIn("private-key", str(args))
+        self.assertEqual(
+            self.docker.call_args_list[-2:],
+            [call("rename", "new", "example"), call("rm", "old", timeout=30)],
+        )
+
+    def test_delete_requires_exact_name_and_id_and_keeps_volumes(self):
+        for change in (
+            {"confirmName": None},
+            {"confirmName": "other"},
+            {"id": "missing"},
+            {"release": ["old"]},
+        ):
+            with self.assertRaises(Problem):
+                self.ops.run({**self.delete, **change})
+        self.docker.assert_not_called()
+        self.ops.run(self.delete)
+        self.docker.assert_called_once_with("rm", "old", timeout=30)
+
+    def test_lan_uses_server_address_and_keeps_key_private(self):
+        self.ops.lan_ip = "192.168.10.5"
+        data = {
+            **self.edit,
+            "action": "create",
+            "name": "new",
+            "port": 8003,
+            "access": "lan",
+            "apiKey": "unique-test-api-key",
+            "lan_ip": "0.0.0.0",
+        }
+        self.ops.worker(data)
+        args = self.docker.call_args.args
+        self.assertIn("192.168.10.5:8003:8000", args)
+        self.assertNotIn("--network", args)
+        self.assertEqual(self.docker.call_args.kwargs["env"]["VLLM_API_KEY"], data["apiKey"])
+        self.assertNotIn(data["apiKey"], str(args))
+        self.assertNotIn(data["apiKey"], json.dumps(self.ops.state()))
+        self.assertNotIn(data["apiKey"], self.ops.path.read_text())
+
+    def test_lan_rejects_missing_or_unsafe_address_and_key_even_with_registration(self):
+        body = {**self.edit, "name": "new", "port": 8003, "access": "lan", "network": "webui"}
+        for address in (None, "0.0.0.0", "127.0.0.1", "8.8.8.8", "invalid"):
+            with self.subTest(address=address), self.assertRaisesRegex(Problem, "LAN"):
+                runtime.create({**body, "apiKey": "test-key-over-16-chars"}, lan_ip=address)
+        for key in ("", "short", "space in this long key", "x" * 257, True, None):
+            with self.subTest(key=key), self.assertRaisesRegex(Problem, "API key"):
+                runtime.create({**body, "apiKey": key}, lan_ip="10.0.0.1", registration=True)
+        for change in (
+            {"access": "host"},
+            {"access": "local"},
+            {"access": "webui", "network": ""},
+            {"network": "other"},
+        ):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                runtime.create(
+                    {**body, "apiKey": "test-key-over-16-chars", **change}, lan_ip="10.0.0.1"
+                )
+        self.docker.assert_not_called()
+
+    def test_change_access_only_and_preserve_existing_key(self):
+        self.ops.lan_ip = "10.0.0.5"
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "budget": 30, "access": "lan", "network": "webui", "apiKey": ""})
+        create = self.docker.call_args_list[1]
+        self.assertIn("10.0.0.5:8002:8000", create.args)
+        self.assertEqual(runtime.option(create.args, "--network"), "webui")
+        self.assertEqual(create.kwargs["env"]["VLLM_API_KEY"], self.model.key)
+        self.assertTrue(self.model.public()["has_key"])
+        self.assertEqual(self.model.public()["access"], "webui")
+
+    def test_lan_key_rotation_only(self):
+        self.ops.lan_ip = "172.20.1.2"
+        self.info["HostConfig"]["PortBindings"]["8000/tcp"][0]["HostIp"] = self.ops.lan_ip
+        self.models[:] = [Model.from_docker(self.info)]
+        self.assertEqual(self.models[0].public()["access"], "lan")
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run(
+            {
+                **self.edit,
+                "budget": 30,
+                "access": "lan",
+                "network": "webui",
+                "apiKey": "new-key-over-16-characters",
+            }
+        )
+        create = self.docker.call_args_list[1]
+        self.assertIn("172.20.1.2:8002:8000", create.args)
+        self.assertEqual(create.kwargs["env"]["VLLM_API_KEY"], "new-key-over-16-characters")
+
+    def test_edit_local_model_into_automatically_registered_webui(self):
+        self.info["HostConfig"]["NetworkMode"] = "bridge"
+        self.info["NetworkSettings"]["Networks"] = {"bridge": {}}
+        self.info["Config"]["Env"] = []
+        self.models[:] = [Model.from_docker(self.info)]
+        self.ops.registration = unittest.mock.Mock()
+        self.ops.registration.status.return_value = {"connected": True}
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "budget": 30, "access": "webui", "network": "webui"})
+        create = self.docker.call_args_list[1]
+        self.assertIn("127.0.0.1:8002:8000", create.args)
+        self.assertEqual(runtime.option(create.args, "--network"), "webui")
+        self.assertTrue(create.kwargs["env"]["VLLM_API_KEY"].startswith("sk-"))
+        self.ops.registration.register.assert_not_called()
+
+    def test_refuse_running_unmanaged_or_stale_targets(self):
+        for field, value in (
+            ("managed", False),
+            ("compose_service", "chat"),
+            ("ephemeral", True),
+            ("status", "serving"),
+            ("status", "sleeping"),
+            ("status", "loading"),
+            ("status", "paused"),
+        ):
+            for data in (self.edit, self.delete):
+                with (
+                    self.subTest(field=field, value=value),
+                    patch.object(self.model, field, value),
+                    self.assertRaises(Problem),
+                ):
+                    self.ops.run(data)
+        with patch.dict(os.environ, VLLM_CONTAINERS="example"):
+            for data in (self.edit, self.delete):
+                with self.assertRaises(Problem):
+                    self.ops.run(data)
+        self.info["State"]["Status"] = "running"
+        with self.assertRaises(Problem):
+            self.ops.run(self.delete)
+        self.docker.assert_not_called()
+
+    def test_reuse_create_validation_and_reject_other_model_port(self):
+        self.models.append(deepcopy(self.model))
+        self.models[-1].id = "other"
+        self.models[-1].endpoint = ("127.0.0.1", 8001)
+        for key, value in (
+            ("image", "--privileged"),
+            ("repo", "--flag"),
+            ("budget", True),
+            ("context", 0),
+            ("budget", 101),
+            ("port", 80),
+            ("port", 8001),
+            ("budget", 30),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(Problem):
+                self.ops.run({**self.edit, key: value})
+        self.docker.assert_not_called()
+
+    def test_staged_failure_or_race_keeps_existing_container(self):
+        self.docker.side_effect = ["sha256:local", Problem("create failed")]
+        with self.assertRaisesRegex(Problem, "create failed"):
+            self.ops.run(self.edit)
+        self.assertEqual(self.docker.call_count, 2)
+        self.docker.reset_mock()
+        changed = deepcopy(self.info)
+        changed["State"]["Status"] = "running"
+        self.slots["inspect"].side_effect = [[self.info], [changed]]
+        self.docker.side_effect = ["sha256:local", "new", ""]
+        with self.assertRaisesRegex(Problem, "Original container kept"):
+            self.ops.run(self.edit)
+        self.assertEqual(self.docker.call_args_list[2:], [call("rm", "new", timeout=30)])
+
+    def test_failed_swap_restores_original_but_timeout_leaves_both(self):
+        self.docker.side_effect = [
+            "sha256:local",
+            "new",
+            "",
+            Problem("conflict"),
+            "",
+            "",
+        ]
+        with self.assertRaisesRegex(Problem, "Original container kept"):
+            self.ops.run(self.edit)
+        self.assertEqual(
+            self.docker.call_args_list[-2:],
+            [call("rename", "old", "example"), call("rm", "new", timeout=30)],
+        )
+        self.docker.reset_mock()
+        self.docker.side_effect = [
+            "sha256:local",
+            "new",
+            "",
+            runtime.CommandTimeout("timeout"),
+        ]
+        with self.assertRaisesRegex(Problem, "timed out"):
+            self.ops.run(self.edit)
+        self.assertEqual(self.docker.call_count, 4)
+
+    def test_mount_outside_library_rejected(self):
+        args = [
+            "--enable-lora",
+            "--max-lora-rank",
+            "8",
+            "--max-loras",
+            "1",
+            "--lora-modules",
+            "a=/adapters/a",
+        ]
+        with self.assertRaises(Problem):
+            adapters.preserve_startup(
+                args,
+                [
+                    {
+                        "Type": "bind",
+                        "Source": "/etc",
+                        "Destination": "/adapters/a",
+                        "RW": False,
+                    }
+                ],
+            )
+
+
+class ComposeTests(unittest.TestCase):
+    def test_limits_keep_comments_quoting_and_unrelated_services(self):
+        args = [
+            "org/model",
+            "--gpu-memory-utilization",
+            "0.30",
+            "--max-model-len",
+            "128000",
+        ]
+        text = """services:
+  llm:
+    command:
+      - org/model
+      - --gpu-memory-utilization
+      - "0.30" # keep
+      - --max-model-len
+      - '128000'
+  peer:
+    image: test
+"""
+        updated, command = compose_lora.edit_limits(text, "llm", args, 15, 32768)
+        self.assertEqual(updated, text.replace("0.30", "0.15").replace("128000", "32768"))
+        self.assertEqual(command[2::2], ["0.15", "32768"])
+        with self.assertRaises(Problem):
+            compose_lora.edit_limits(text.replace("0.30", "${BUDGET}"), "llm", args, 15, 32768)
+
+    def test_cannot_delete_service_with_dependents(self):
+        model = unittest.mock.Mock(compose_service="llm", ephemeral=False, status="stopped")
+        config = {"services": {"llm": {}, "web": {"depends_on": {"llm": {}}}}}
+        with (
+            patch.object(compose_lora.ModelPlan, "load", return_value=(config, {}, [])),
+            self.assertRaisesRegex(Problem, "depends"),
+        ):
+            compose_lora.ModelPlan(model, {"action": "delete_compose"})

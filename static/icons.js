@@ -5,6 +5,8 @@ const paths = {
   settings: '<path d="m9.3 4.1.5-2h4.4l.5 2 2.2 1.3 2-.6L21.2 9l-1.6 1.5v3L21.2 15l-2.3 4.2-2-.6-2.2 1.3-.5 2H9.8l-.5-2-2.2-1.3-2 .6L2.8 15l1.6-1.5v-3L2.8 9l2.3-4.2 2 .6z"/><circle cx="12" cy="12" r="3.3"/>',
   refresh: '<path d="M20 5v6h-6M4 19v-6h6M4.6 8.5a8 8 0 0 1 13-2.1L20 10M4 14l2.4 3.6a8 8 0 0 0 13-2.1"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
+  edit: '<path d="m15 5 4 4M4 16 17 3a1.4 1.4 0 0 1 2 0l2 2a1.4 1.4 0 0 1 0 2L8 20l-5 1z"/>',
+  trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>',
   chip: '<rect x="4" y="4" width="16" height="16" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1"/><path d="M9 2v2m6-2v2m5 5h2m-2 6h2m-7 5v2m-6-2v2M2 9h2m-2 6h2"/>',
   pulse: '<path d="M2 12h5l3-9 4 18 3-9h5"/>',
   temp: '<path d="M9 13.2V5a3 3 0 1 1 6 0v8.2a5 5 0 1 1-6 0ZM12 10v7"/><circle cx="12" cy="17" r="1"/>',

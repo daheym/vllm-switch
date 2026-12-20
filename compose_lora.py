@@ -1,4 +1,4 @@
-"""Add one startup adapter to an explicitly trusted, single-file Compose service."""
+"""Modify one explicitly trusted, single-file Compose service."""
 
 from __future__ import annotations
 
@@ -15,14 +15,7 @@ import runtime
 from runtime import Problem
 
 
-def edit_command(text, service, args, module, rank, count):
-    """Preserve comments, variable references and unrelated YAML verbatim.
-
-    Support block lists with one argument per line. Compose itself validates the
-    entire result against the expected command before we write anything.
-    """
-    lines = text.splitlines(keepends=True)
-    newline = "\r\n" if "\r\n" in text else "\n"
+def service_block(lines, service, *, command=False):
     unsupported = Problem("Use a plain Compose service with one command argument per line.")
 
     def block(start, end, key):
@@ -45,10 +38,25 @@ def edit_command(text, service, args, module, rank, count):
 
     start, end = block(0, len(lines), "services")
     start, end = block(start, end, service)
-    start, end = block(start, end, "command")
+    if not command:
+        return start - 1, end
+    return block(start, end, "command")
+
+
+def command_lines(text, service, args):
+    lines = text.splitlines(keepends=True)
+    start, end = service_block(lines, service, command=True)
     indices = [i for i in range(start, end) if lines[i].lstrip().startswith("- ")]
     if not indices or len(indices) != len(args):
-        raise unsupported
+        raise Problem("Use a plain Compose command with one argument per line.")
+    return lines, indices
+
+
+def edit_command(text, service, args, module, rank, count):
+    """Preserve comments, variable references and unrelated YAML verbatim."""
+    lines, indices = command_lines(text, service, args)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    unsupported = Problem("Use a plain Compose service with one command argument per line.")
     prefix = lines[indices[0]].split("-", 1)[0] + "- "
     updated = list(args)
     extra = []
@@ -121,23 +129,11 @@ def replace(path, text, expected=None):
             temp.unlink(missing_ok=True)
 
 
-class Plan:
-    def __init__(self, model, item):
-        self.model = model
-        self.service = model.compose_service
-        if not self.service or model.ephemeral or model.status not in ("serving", "stopped"):
-            raise Problem("Choose a serving or stopped model from the configured Compose file.")
-        self.running = model.status == "serving"
-        if model.fixed_adapters is None or (self.running and not model.listed):
-            raise Problem("Could not check the existing adapter list.")
-        if self.running and model.removable:
-            raise Problem("Unload temporary adapters before recreating this server.")
-        taken = {model.alias, *model.weights, *model.fixed_adapters}
-        self.name, adapter = adapters.selection(item, model.repo, taken)
-        self.count = len(model.fixed_adapters) + 1
-        if self.count > adapters.MAX_ADAPTERS:
-            raise Problem("The startup adapter list is full.")
-        location = adapters.location(model, adapter)
+class ServicePlan:
+    deleting = False
+
+    def load(self):
+        model = self.model
         self.path = Path(os.environ["VLLM_COMPOSE_FILE"])
         if (
             self.path.is_symlink()
@@ -163,21 +159,26 @@ class Plan:
         if runtime.docker("image", "inspect", "-f", "{{.Id}}", spec["image"]) != info["Image"]:
             raise Problem("The local image changed. Reconcile the Compose service first.")
         self.preserve_environment(info, spec, labels["com.docker.compose.config-hash"])
-        self.proposed, expected = edit_command(
-            self.original, self.service, args, f"{self.name}={location}", adapter.rank, self.count
-        )
-        spec["command"] = expected
-        rendered = self.compose("config", "--format", "json", candidate=self.proposed)
-        if json.loads(rendered) != config:
+        return config, spec, args
+
+    def validate(self, config):
+        rendered = json.loads(self.compose("config", "--format", "json", candidate=self.proposed))
+        if self.deleting:
+            # Compose omits resources no remaining service references, even
+            # though their declarations are untouched in the source file.
+            for key in ("networks", "volumes", "secrets", "configs"):
+                if key in config:
+                    config[key] = {
+                        k: v for k, v in config[key].items() if k in rendered.get(key, {})
+                    }
+                    if not config[key]:
+                        del config[key]
+        if rendered != config:
             raise Problem("Compose validation found unrelated changes. No files were modified.")
         self.preview = {
+            "id": self.model.id,
             "service": self.service,
             "restart": self.running,
-            "adapter": self.name,
-            "source": adapter.source,
-            "rank": adapter.rank,
-            "rankLimit": int(runtime.option(expected, "--max-lora-rank", "16")),
-            "count": self.count,
             "revision": str(self.path.stat().st_mtime_ns),
             "keepEnvironment": self.overlay is not None,
         }
@@ -257,7 +258,7 @@ class Plan:
 
     def apply(self, ops, confirmation):
         if self.preview != confirmation:
-            raise Problem("The adapter or container changed. Review the restart again.")
+            raise Problem("The model or configuration changed. Review the changes again.")
         self.check_target()
         latest = runtime.Model.from_docker(runtime.inspect(self.model.id)[0]).probe()
         if latest.status != self.model.status or latest.started != self.model.started:
@@ -267,9 +268,13 @@ class Plan:
         auth.CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
         replace(auth.CONFIG / "compose.previous.yaml", self.original)
         replace(self.path, self.proposed, self.original)
-        ops.progress(f"Recreating {self.model.title} with {self.name}…")
         try:
-            self.recreate(ops)
+            if self.deleting:
+                ops.progress(f"Deleting {self.model.title}…")
+                runtime.docker("rm", self.model.id, timeout=30)
+            else:
+                ops.progress(f"Recreating {self.model.title}…")
+                self.recreate(ops)
         except runtime.CommandTimeout:
             raise Problem(
                 "Docker timed out. Check the container and the private Compose backup before retrying."
@@ -280,7 +285,7 @@ class Plan:
                 replace(self.path, self.original, self.proposed)
                 # If Compose rejected the command before taking the old
                 # container down, do not interrupt it just to roll back.
-                active = self.compose("ps", "-aq", self.service)
+                active = self.model.id if self.deleting else self.compose("ps", "-aq", self.service)
                 if active != self.model.id or (
                     self.running and not runtime.inspect(active)[0]["State"]["Running"]
                 ):
@@ -289,8 +294,124 @@ class Plan:
                 raise Problem(
                     "Could not restore automatically. Check Compose and the private backup."
                 ) from None
-            reason = str(error) if isinstance(error, Problem) else "Adapter setup failed."
+            reason = str(error) if isinstance(error, Problem) else "Compose update failed."
             raise Problem(f"{reason} Previous configuration restored.") from None
-        return f"Added {self.name} to {self.model.title}." + (
+        return self.message
+
+
+class Plan(ServicePlan):
+    def __init__(self, model, item):
+        self.model = model
+        self.service = model.compose_service
+        if not self.service or model.ephemeral or model.status not in ("serving", "stopped"):
+            raise Problem("Choose a serving or stopped model from the configured Compose file.")
+        self.running = model.status == "serving"
+        if model.fixed_adapters is None or (self.running and not model.listed):
+            raise Problem("Could not check the existing adapter list.")
+        if self.running and model.removable:
+            raise Problem("Unload temporary adapters before recreating this server.")
+        taken = {model.alias, *model.weights, *model.fixed_adapters}
+        self.name, adapter = adapters.selection(item, model.repo, taken)
+        self.count = len(model.fixed_adapters) + 1
+        if self.count > adapters.MAX_ADAPTERS:
+            raise Problem("The startup adapter list is full.")
+        location = adapters.location(model, adapter)
+        config, spec, args = self.load()
+        self.proposed, expected = edit_command(
+            self.original,
+            self.service,
+            args,
+            f"{self.name}={location}",
+            adapter.rank,
+            self.count,
+        )
+        spec["command"] = expected
+        self.validate(config)
+        self.preview.update(
+            {
+                "adapter": self.name,
+                "source": adapter.source,
+                "rank": adapter.rank,
+                "rankLimit": int(runtime.option(expected, "--max-lora-rank", "16")),
+                "count": self.count,
+            }
+        )
+        self.message = f"Added {self.name} to {self.model.title}." + (
             "" if self.running else " Start it to load the adapter."
         )
+
+
+def edit_limits(text, service, args, budget, context):
+    """Only replace literal values. Preserve comments, quoting and other flags."""
+    runtime.validate_limits(budget, context)
+    lines, indices = command_lines(text, service, args)
+    updated = list(args)
+    for flag, value in (
+        ("--gpu-memory-utilization", budget / 100),
+        ("--max-model-len", context),
+    ):
+        if args.count(flag) != 1 or any(a.startswith(flag + "=") for a in args):
+            raise Problem(f"Set {flag} on a separate line in Compose before editing.")
+        pos = args.index(flag) + 1
+        if pos >= len(args):
+            raise Problem(f"Check {flag} in Compose.")
+        if runtime.numeric(args[pos]) == value:
+            continue
+        raw = lines[indices[pos]]
+        literal = re.fullmatch(r""" *- +(["']?)([0-9]+(?:\.[0-9]+)?)\1 *(?:#.*)?""", raw.rstrip())
+        if not literal or literal[2] != args[pos]:
+            raise Problem(f"Set {flag} to a literal number in Compose before editing.")
+        start, end = literal.span(2)
+        lines[indices[pos]] = raw[:start] + str(value) + raw[end:]
+        updated[pos] = str(value)
+    if updated == args:
+        raise Problem("Change the memory budget or context window before saving.")
+    return "".join(lines), updated
+
+
+class ModelPlan(ServicePlan):
+    """Edit limits or remove a single stopped service in the trusted project."""
+
+    def __init__(self, model, data):
+        self.model = model
+        self.service = model.compose_service
+        self.running = False
+        if not self.service or model.ephemeral or model.status not in ("stopped", "failed"):
+            raise Problem("Choose a stopped model from the configured Compose file.")
+        self.deleting = data["action"] == "delete_compose"
+        config, spec, args = self.load()
+        if self.deleting:
+            if any(
+                self.service in other.get("depends_on", {}) for other in config["services"].values()
+            ):
+                raise Problem(
+                    "Another Compose service depends on this model. Update its dependencies first."
+                )
+            lines = self.original.splitlines(keepends=True)
+            start, end = service_block(lines, self.service)
+            while end > start and (
+                not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")
+            ):
+                end -= 1
+            del config["services"][self.service]
+            if not config["services"]:
+                # YAML requires an explicit empty mapping for the last service.
+                for i in range(start):
+                    if re.fullmatch(r" *services: *(?:#.*)?", lines[i].rstrip()):
+                        lines[i] = lines[i].replace("services:", "services: {}", 1)
+                        break
+            self.proposed = "".join(lines[:start] + lines[end:])
+            self.message = f"Deleted {model.name} and its Compose service. Mounted data kept."
+        else:
+            self.proposed, spec["command"] = edit_limits(
+                self.original,
+                self.service,
+                args,
+                data.get("budget"),
+                data.get("context"),
+            )
+            self.message = f"Updated {model.name}. Start it to use the new settings."
+        self.validate(config)
+        self.preview["action"] = data["action"]
+        if not self.deleting:
+            self.preview.update(budget=data["budget"], context=data["context"])
