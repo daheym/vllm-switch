@@ -159,7 +159,7 @@ function statusBadge(m) {
     <span class="requests">${requestLabel(m.requests)}</span></span>`;
 }
 
-function card(m, hue, group) {
+function card(m, group, art) {
   const title = esc(m.title);
   const grouped = group.members.length > 1;
   const serving = isServing(m);
@@ -185,7 +185,7 @@ function card(m, hue, group) {
   }
   const weightText = serving ? weightLabel(m, weight(m)) : 'Base model';
   return `<div class="card-head">
-      ${artwork(hue)}
+      ${art}
       <div class="card-top">
         ${grouped ? `<button class="variants" data-click="variants" aria-haspopup="dialog">
           ${icon('layers',16)}<strong>${esc(group.name)}</strong>
@@ -266,7 +266,9 @@ function render() {
     const focus = node.contains(document.activeElement) && document.activeElement.dataset.click;
     node.className = 'card' + (isServing(m) ? '' : ' off');
     node.dataset.hue = hue;
-    node.innerHTML = card(m, hue, group);
+    const {svg, phase} = artwork(m.name);
+    node.style.setProperty('--wave-start', phase + 'deg');
+    node.innerHTML = card(m, group, svg);
     node.renderKey = key;
     if (focus) node.querySelector(`[data-click="${focus}"]`)?.focus({preventScroll:true});
   });

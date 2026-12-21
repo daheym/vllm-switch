@@ -87,12 +87,13 @@ h1 { margin-right: auto; font-size: 32px; font-weight: 640; letter-spacing: -.05
 .off .art { opacity: .6 }
 @property --wave-phase { syntax: '<angle>'; inherits: true; initial-value: 0deg }
 @keyframes wave { to { --wave-phase: 1turn } }
+.art path {
+  --phase: calc(var(--wave-start) + var(--wave-phase));
+  translate: calc(11px * (cos(var(--phase)) - 1)) 0;
+  rotate: calc(4deg * sin(var(--phase)))
+}
 @media (prefers-reduced-motion: no-preference) {
   .card[data-busy] .art { animation: wave 5.6s linear infinite }
-  .card[data-busy] .art path {
-    translate: calc(11px * (cos(var(--wave-phase)) - 1)) 0;
-    rotate: calc(4deg * sin(var(--wave-phase)))
-  }
 }
 .card-top { height: 29px; justify-content: space-between; margin-bottom: 28px }
 .status { gap: 7px; color: #8ae5b8; font-size: 12px; font-weight: 520; padding: 4px 10px; background-color: #273931; border-radius: 20px }

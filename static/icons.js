@@ -32,17 +32,22 @@ export function icon(name, size = 18) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
 }
 
-// Each family has a distinct contour. Interpolated curves form a fine wire surface.
-export function artwork(index) {
-  const shape = index % 2;
+export function artwork(name) {
+  // Seed the ribbon from the container name so it survives refreshes and reordering.
+  let seed = 2166136261;
+  for (const ch of name) seed = Math.imul(seed ^ ch.charCodeAt(0), 16777619);
+  const shape = seed & 1;
+  const phase = (seed >>> 4) % 360;
+  const bend = (seed >>> 16) % 37 - 18;
   const curves = [];
   for (let i=0; i<45; i++) {
     const t=i/44;
     const d = shape
-      ? `M0 ${88+t*57} C105 ${8+t*170} 121 ${233-t*126} 200 ${112-t*37} S280 ${24+t*80} 394 ${71+t*53}`
-      : `M0 ${108-t*21} C84 ${157-t*96} 118 ${28+t*154} 181 ${61+t*52} S295 ${214-t*198} 398 ${1+t*112}`;
+      ? `M0 ${88+t*57} C105 ${8+t*170} 121 ${233-t*126} ${200+bend} ${112-t*37} S280 ${24+t*80} 394 ${71+t*53}`
+      : `M0 ${108-t*21} C84 ${157-t*96} 118 ${28+t*154} ${181+bend} ${61+t*52} S295 ${214-t*198} 398 ${1+t*112}`;
     // Offset the pivots so the strands twist together as the ribbon moves.
     curves.push(`<path d="${d}" transform-origin="${60+t*240} 80" opacity="${.28+.57*Math.sin(t*2.7)}"/>`);
   }
-  return `<svg viewBox="0 0 360 160" preserveAspectRatio="none" class="art" fill="none" stroke="currentColor" stroke-width=".92" aria-hidden="true">${curves.join('')}</svg>`;
+  const svg = `<svg viewBox="0 0 360 160" preserveAspectRatio="none" class="art" fill="none" stroke="currentColor" stroke-width=".92" aria-hidden="true">${curves.join('')}</svg>`;
+  return {svg, phase};
 }

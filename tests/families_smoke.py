@@ -41,6 +41,14 @@ def exercise(page, url, snapshot, submit):
         with page.expect_response("**/api/state"):
             click(page, "Refresh status")
 
+    def pattern(card):
+        return card.locator(".art path").first.evaluate(
+            """path => {
+                const style = getComputedStyle(path);
+                return [path.getAttribute('d'), style.translate, style.rotate];
+            }"""
+        )
+
     # Memory and GPU load are independent. Zero load is a valid reading.
     memory = page.get_by_role("meter", name="Unified memory used")
     utilization = page.get_by_role("meter", name="GPU utilization")
@@ -74,6 +82,8 @@ def exercise(page, url, snapshot, submit):
     # A single size and an unrelated model keep their individual cards.
     expect(cards).to_have_count(2)
     expect(picker).to_have_count(0)
+    small = page.locator("#card-small")
+    small_pattern = pattern(small)
     models.extend(
         [
             model("big", "Qwen/Qwen4-35B-A3B-FP8", "primary", "serving"),
@@ -86,6 +96,7 @@ def exercise(page, url, snapshot, submit):
     expect(page.locator("#running")).to_have_text("2 of 4 serving")
     big = page.locator("#card-big")
     expect(big).to_be_visible()
+    assert pattern(big) != small_pattern
 
     # Only the busy variant moves, and count changes keep the same animation.
     art = big.locator(".art")
@@ -113,7 +124,7 @@ def exercise(page, url, snapshot, submit):
     expect(dialog).to_contain_text("Sleeping")
     dialog.locator('[data-variant="small"]').click()
     refresh()
-    small = page.locator("#card-small")
+    assert pattern(small) == small_pattern
     click(small, "Start")
     expect(dialog.locator("#forecast")).to_contain_text("105%")
     click(dialog, "Cancel")
@@ -159,6 +170,7 @@ def exercise(page, url, snapshot, submit):
     page.reload()
     expect(cards).to_have_count(3)
     expect(small.locator(".weight")).to_have_text("small-adapter")
+    assert pattern(small) == small_pattern
     expect(picker).to_contain_text("2 variants · 1 serving")
 
     # The override can be cleared, and a custom name can join a detected family.
@@ -175,10 +187,10 @@ def exercise(page, url, snapshot, submit):
     expect(cards).to_have_count(1)
     expect(picker).to_contain_text("4 variants · 3 serving")
     page.set_viewport_size({"width": 320, "height": 700})
-    assert meters.evaluate_all("([memory, gpu]) => memory.offsetTop < gpu.offsetTop")
     picker.click()
     dialog.locator('[data-variant="sleep"]').click()
     expect(page.locator("#card-sleep [data-click=start]")).to_have_text("Wake")
+    assert meters.evaluate_all("([memory, gpu]) => memory.offsetTop < gpu.offsetTop")
     models.pop()
     refresh()
     expect(picker).to_contain_text("3 variants · 3 serving")
