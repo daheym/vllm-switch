@@ -4,7 +4,7 @@ Manage Docker-hosted vLLM models from a small web dashboard. Keep several models
 
 The dashboard runs on the Docker host. It uses the Python standard library and the Docker CLI, with no build step or external frontend assets.
 
-![A screenshot of vLLM Switch UI with 2 models loaded.](.img/screenshot_2models.png)
+![A screenshot of vLLM Switch UI with 2 models loaded.](.img/screenshot-4-models.png)
 
 ## Quick start on the host
 
