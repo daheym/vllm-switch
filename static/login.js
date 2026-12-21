@@ -13,8 +13,8 @@ try {
     document.querySelector('h1').textContent = 'Set your password';
     document.querySelector('#label').textContent = 'One-time setup code';
     fields.password.autocomplete = 'one-time-code';
-    document.querySelector('#enroll').hidden = false;
-    fields.new.disabled = fields.confirm.disabled = false;
+    const enroll = document.querySelector('#enroll');
+    enroll.replaceWith(enroll.content);
     submit.textContent = 'Save and sign in';
   }
   form.hidden = false;
@@ -26,7 +26,7 @@ try {
 form.onsubmit = async event => {
   event.preventDefault();
   error.textContent = '';
-  if (fields.new.value !== fields.confirm.value) {
+  if (fields.new && fields.new.value !== fields.confirm.value) {
     error.textContent = 'The passwords do not match.';
     fields.confirm.focus();
     return;
@@ -35,10 +35,10 @@ form.onsubmit = async event => {
   try {
     const response = await fetch('/api/login', {
       method:'POST', headers:{...headers,'Content-Type':'application/json'},
-      body:JSON.stringify({password:fields.password.value, new:fields.new.value})
+      body:JSON.stringify({password:fields.password.value, new:fields.new?.value})
     });
     if (response.ok) {
-      form.reset();
+      form.remove();
       location.replace('/');
     } else {
       error.textContent = (await response.json()).error;

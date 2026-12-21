@@ -22,6 +22,8 @@ Open [http://127.0.0.1:3030](http://127.0.0.1:3030) on the host. This mode binds
 
 The supplied systemd user service uses HTTPS, a shared administrator login and a private IPv4 subnet. It requires OpenSSL. Keep the dashboard on a trusted LAN. Anyone with the login can control model containers. Treat [Docker access](https://docs.docker.com/engine/security/) as privileged.
 
+**Already running the LAN service?** If your browser shows a certificate warning or won't save your password, [start at step 3](#3-trust-the-dashboard-certificate-and-sign-in). You can keep your current password and leave the service running.
+
 ### 1. Configure the host
 
 For a fresh installation, copy the [example settings](service.env.example) outside the checkout.
@@ -45,7 +47,7 @@ Edit `~/.config/model-webui/service.env` on the Docker host. Put only service se
 | `VLLM_ADAPTERS_DIR` | Optional. Absolute path to a trusted directory of local LoRA adapters on the Docker host. |
 | `VLLM_COMPOSE_FILE` | Optional. Absolute path to one trusted Compose file. Allows signed-in administrators to edit model limits, add startup LoRAs and delete eligible model services. |
 
-### 2. Start the service and sign in
+### 2. Start the service
 
 Run the following commands from the checkout. Save the one-time setup code printed by the first command. Running it again replaces the existing login.
 
@@ -53,12 +55,47 @@ Run the following commands from the checkout. Save the one-time setup code print
 python3 server.py --reset-login
 systemctl --user enable --now "$PWD/model-webui.service"
 systemctl --user status model-webui.service
-openssl x509 -in ~/.config/model-webui/cert.pem -noout -fingerprint -sha256
 ```
 
-On another computer, open `https://<host-ip>:<port>` using the address without its subnet prefix. For the example above, that would be `https://192.168.1.50:3030`. On the host, you can also use `https://127.0.0.1:3030`.
+### 3. Trust the dashboard certificate and sign in
 
-The first start generates a self-signed certificate. Before entering credentials, compare its SHA-256 fingerprint in the browser's certificate viewer with the output from the host. Enter the setup code and choose a separate password of at least 12 characters. Sessions expire after 12 hours or a service restart. Use **Settings → Sign out** to end the current session.
+On first start, Switch generates a self-signed HTTPS certificate for the LAN IP, `127.0.0.1` and `localhost`. Complete these steps once per browser profile. Copy only the public certificate. **Keep the private key (`key.pem`) on the host.**
+
+#### Export the certificate on the Docker host
+
+Run these commands and keep the 64-character SHA-256 fingerprint for the next step.
+
+```sh
+openssl x509 -in ~/.config/model-webui/cert.pem -outform DER -out ~/.config/model-webui/vllm-switch.crt
+sha256sum ~/.config/model-webui/vllm-switch.crt
+```
+
+#### Copy and verify the certificate on your computer
+
+On Windows, open PowerShell. Replace `user@192.168.1.50` with your SSH username and the Docker host's LAN IP. When prompted, paste just the fingerprint from the host.
+
+```powershell
+$cert = "$HOME\Downloads\vllm-switch.crt"
+scp user@192.168.1.50:.config/model-webui/vllm-switch.crt $cert
+if ($LASTEXITCODE -ne 0) { throw "Certificate copy failed" }
+$actual = (Get-FileHash -LiteralPath $cert -Algorithm SHA256).Hash
+$actual -eq (Read-Host "SHA-256 fingerprint from the Docker host").Trim()
+```
+
+Continue only if the copy succeeded and PowerShell printed `True`. On Linux, copy the file with `scp user@192.168.1.50:.config/model-webui/vllm-switch.crt .` and check that `sha256sum vllm-switch.crt` matches the host fingerprint.
+
+#### Import the verified certificate in your browser
+
+| Browser | Paste into the address bar |
+| --- | --- |
+| Chrome | `chrome://certificate-manager/localcerts/usercerts` |
+| Edge | `edge://certificate-manager/localcerts/usercerts` |
+
+Under **Trusted Certificates**, select **Import** and choose the verified `vllm-switch.crt` file. Other browsers may use their own certificate manager or the operating system's trust store.
+
+Open `https://<host-ip>:<port>`, for example `https://192.168.1.50:3030`. If a warning remains, stop and check the IP, expiration date and fingerprint before entering credentials. Once the page opens without a warning, bookmark that HTTPS address and use it each time you sign in.
+
+For a new installation, enter the setup code and choose a separate password of at least 12 characters. Existing users can sign in with their current password. Your password manager may show `admin` as the username for this shared account. To check autofill after saving, choose **Settings → Sign out** and sign in again. Sessions expire after 12 hours or a service restart.
 
 ## Manage models
 
@@ -186,7 +223,7 @@ For manual setup, select **Open WebUI network**, supply your own vLLM key and ad
 
 - **Service settings** — After editing `service.env`, run `systemctl --user restart model-webui.service`. If the unit file changed, run `systemctl --user daemon-reload` first. The service follows the lifetime of your systemd user manager.
 - **Login recovery** — Stop the service, run `python3 server.py --reset-login` from the checkout, then start the service and use the new code.
-- **Certificate renewal** — The certificate lasts one year. To renew it or change the LAN IP, stop the service, move both `cert.pem` and `key.pem` to a private backup, update the settings and restart. Verify the new fingerprint.
+- **Certificate renewal** — The certificate lasts one year. To renew it or change the LAN IP, stop the service, move both `cert.pem` and `key.pem` to a private backup, update the settings and restart. Remove the old certificate from each browser, then [export, verify and import the replacement](#3-trust-the-dashboard-certificate-and-sign-in).
 - **Private files** — Keep `~/.config/model-webui/` private. It contains the service settings, certificate, private key, salted login hash and, if connected, the Open WebUI administrator key in `registration.json`. The dashboard keeps up to 100 operations in `.data/history.json` inside the checkout.
 
 ## Tests
@@ -197,9 +234,10 @@ Run the unit tests with Python and OpenSSL. They require no GPU or Docker daemon
 python3 -m unittest discover -s tests -v
 ```
 
-Optional browser tests use Python Playwright and Chromium. The family test uses a simulated inventory and needs no Docker daemon. The other tests use a local `node:22-bookworm-slim` image and disposable Docker containers without model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
+Optional browser tests use Python Playwright and Chromium. The login and family tests use a simulated inventory and need no Docker daemon. The login test uses Linux `certutil` (`libnss3-tools` on Ubuntu) to trust a temporary certificate in an isolated browser profile. The other tests use a local `node:22-bookworm-slim` image and disposable Docker containers without model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
 
 ```sh
+python3 tests/login_smoke.py
 python3 tests/families_smoke.py
 python3 tests/manage_smoke.py
 python3 tests/docker_smoke.py

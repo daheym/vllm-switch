@@ -14,18 +14,19 @@
     <div class="brand"><img src="/mark.svg" alt="" width="26" height="26">vLLM Switch</div>
     <h1>Sign in</h1>
     <form method="post" hidden>
+      <input type="text" name="username" autocomplete="username" value="admin" hidden readonly>
       <label class="field"><span id="label">Password</span>
         <input name="password" type="password" autocomplete="current-password" maxlength="256" required>
       </label>
-      <div id="enroll" hidden>
+      <template id="enroll">
         <label class="field">New password
-          <input name="new" type="password" autocomplete="new-password" minlength="12" maxlength="256" disabled required>
+          <input name="new" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
           <span class="hint">Use at least 12 characters.</span>
         </label>
         <label class="field">Confirm password
-          <input name="confirm" type="password" autocomplete="new-password" maxlength="256" disabled required>
+          <input name="confirm" type="password" autocomplete="new-password" maxlength="256" required>
         </label>
-      </div>
+      </template>
       <button class="primary" type="submit">Sign in</button>
     </form>
     <p class="error" role="alert"></p>
