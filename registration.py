@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from urllib.parse import quote
 
+import presets
 import runtime
 from runtime import Problem
 
@@ -52,7 +53,10 @@ class OpenWebUI:
         # Do not forward credentials on redirects or return upstream error bodies.
         conn = http.client.HTTPConnection(self.address, 8080, timeout=12)
         try:
-            headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
+            headers = {
+                "Authorization": f"Bearer {self.key}",
+                "Content-Type": "application/json",
+            }
             conn.request(
                 "GET" if body is None else "POST",
                 path,
@@ -93,8 +97,7 @@ class OpenWebUI:
             raise Problem("Open WebUI returned an unexpected model list.")
         return listing["data"]
 
-    def rename(self, model, title, *, initial=False):
-        """Only change the name of the verified base model, never a preset or adapter."""
+    def _verified_item(self, model):
         config = self.config()
         matches = [
             item
@@ -114,6 +117,29 @@ class OpenWebUI:
             or item.get("preset")
         ):
             raise Problem("Could not match this model to its active Open WebUI connection.")
+        return item
+
+    def _editable(self, model, item, info):
+        path = "/api/v1/models/model?id=" + quote(model.alias, safe="")
+        current = self.request(path)
+        if (
+            not isinstance(current, dict)
+            or current.get("write_access") is not True
+            or current.get("id") != model.alias
+            or current.get("base_model_id") is not None
+            or current.get("is_active") is not True
+            or current.get("version_id") != info.get("version_id")
+            or current.get("name") != item.get("name")
+            or not isinstance(current.get("meta"), dict)
+            or not isinstance(current.get("params"), dict)
+            or not isinstance(current.get("access_grants"), list)
+        ):
+            raise Problem("Could not verify the current Open WebUI model settings.")
+        return current
+
+    def rename(self, model, title, *, initial=False):
+        """Only change the name of the verified base model, never a preset or adapter."""
+        item = self._verified_item(model)
         if item.get("name") == title:
             return
         info = item.get("info") or {}
@@ -125,21 +151,7 @@ class OpenWebUI:
                 return
             # The public listing strips prompts and images. Read the full editable
             # record for updates and preserve the existing configuration and grants.
-            path = "/api/v1/models/model?id=" + quote(model.alias, safe="")
-            current = self.request(path)
-            if (
-                not isinstance(current, dict)
-                or current.get("write_access") is not True
-                or current.get("id") != model.alias
-                or current.get("base_model_id") is not None
-                or current.get("is_active") is not True
-                or current.get("version_id") != info.get("version_id")
-                or current.get("name") != item.get("name")
-                or not isinstance(current.get("meta"), dict)
-                or not isinstance(current.get("params"), dict)
-                or not isinstance(current.get("access_grants"), list)
-            ):
-                raise Problem("Could not verify the current Open WebUI model settings.")
+            current = self._editable(model, item, info)
             body = {k: current[k] for k in ("id", "meta", "params", "access_grants")}
             route = "/api/v1/models/model/update"
         else:
@@ -157,7 +169,64 @@ class OpenWebUI:
             isinstance(row, dict) and row.get("id") == model.alias and row.get("name") == title
             for row in self.refresh_models()
         ):
-            raise Problem("Open WebUI saved the name but did not list it. Check its model settings.")
+            raise Problem(
+                "Open WebUI saved the name but did not list it. Check its model settings."
+            )
+
+    def _preset_record(self, model):
+        item = self._verified_item(model)
+        info = item.get("info") or {}
+        if not isinstance(info, dict) or info.get("base_model_id"):
+            raise Problem("Select a base model, not an Open WebUI preset.")
+        if not info.get("id"):
+            if not isinstance(item.get("name"), str) or not item["name"]:
+                raise Problem("No provider model name found.")
+            return {
+                "id": model.alias,
+                "name": item["name"],
+                "params": {},
+                "meta": {},
+                "version_id": None,
+                "access_grants": [],
+                "create": True,
+            }
+        if info["id"] != model.alias:
+            raise Problem("Open WebUI returned a different model ID.")
+        current = self._editable(model, item, info)
+        return {
+            key: current.get(key)
+            for key in ("id", "name", "params", "meta", "version_id", "access_grants")
+        }
+
+    def reasoning(self, model, data=None):
+        record = self._preset_record(model)
+        preview = presets.preview(model, record)
+        if data is None:
+            return preview
+        if data.get("revision") != preview["revision"]:
+            raise Problem("The model settings changed. Preview the reasoning menu again.")
+        menu = presets.build(model.repo, data.get("default"), data.get("labels"))
+        if preview["installed"] and menu == preview["menu"]:
+            return "Reasoning presets are already up to date."
+        params = dict(record["params"])
+        controls = dict(params.get("model_controls", {}))
+        controls["reasoning"] = menu
+        params["model_controls"] = controls
+        body = {key: record[key] for key in ("id", "name", "meta", "access_grants")}
+        body.update(params=params, commit_message="Publish reasoning presets from vLLM Switch")
+        action = "create" if record.get("create") else "model/update"
+        saved = self.request("/api/v1/models/" + action, body)
+        if not isinstance(saved, dict) or saved.get("id") != model.alias:
+            raise Problem("Open WebUI did not confirm the reasoning menu. Check the model.")
+        check = self._preset_record(model)
+        if (
+            check["params"] != params
+            or check["name"] != record["name"]
+            or check["access_grants"] != record["access_grants"]
+            or (not record.get("create") and check["meta"] != record["meta"])
+        ):
+            raise Problem("Verify the saved model settings in Open WebUI before continuing.")
+        return "Published reasoning presets in Open WebUI. Refresh existing tabs."
 
     def register(self, model, *, create=True):
         config = self.config()
@@ -192,7 +261,8 @@ class OpenWebUI:
             "connection_type": "local",
         }
         listing = self.request(
-            "/openai/verify", {"url": model.internal_url, "key": model.key, "config": settings}
+            "/openai/verify",
+            {"url": model.internal_url, "key": model.key, "config": settings},
         )
         models = listing.get("data") if isinstance(listing, dict) else None
         if not isinstance(models, list) or not any(
@@ -216,7 +286,9 @@ class OpenWebUI:
             try:
                 self.rename(model, model.title, initial=True)
             except Problem as error:
-                raise Problem(f"Registered in Open WebUI. Display name not confirmed. {error}") from None
+                raise Problem(
+                    f"Registered in Open WebUI. Display name not confirmed. {error}"
+                ) from None
         else:
             self.refresh_models()
         return "Registered in Open WebUI. Model list refreshed."
@@ -279,3 +351,9 @@ class Registration:
     def rename(self, model, title):
         with self.lock:
             self._client(model).rename(model, title)
+
+    def reasoning(self, model, data=None):
+        if model.status != "serving" or not model.listed or model.alias not in model.weights:
+            raise Problem("Start the base model and verify its model list first.")
+        with self.lock:
+            return self._client(model).reasoning(model, data)

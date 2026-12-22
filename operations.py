@@ -113,7 +113,13 @@ class Operations:
             message = "Unexpected error. Check container status and the service log."
         with self.lock:
             self.history.insert(
-                0, {"id": self.job["id"], "time": int(time.time()), "ok": ok, "message": message}
+                0,
+                {
+                    "id": self.job["id"],
+                    "time": int(time.time()),
+                    "ok": ok,
+                    "message": message,
+                },
             )
             del self.history[100:]
             self.job = None
@@ -165,6 +171,8 @@ class Operations:
                 raise Problem(f"Added {name}. {error}") from None
             return f"Added {name}. Start it to load the weights."
         if action not in (
+            "variant",
+            "reasoning",
             "rename",
             "edit",
             "delete",
@@ -198,12 +206,24 @@ class Operations:
         ):
             raise Problem("The selected models changed. Review the switch and retry.")
         model = models[target]
+        if model.unverified or any(models[ident].unverified for ident in ids):
+            raise Problem("Restore the approved GB10 image pin before managing this engine.")
+        if action == "variant":
+            self.progress("Creating a stopped GB10 variant…")
+            return f"Added {runtime.create_variant(model, data.get('profile'))}. Use Switch to load it."
+        if action == "reasoning":
+            if not connected:
+                raise Problem("Connect Open WebUI before publishing presets.")
+            self.progress("Checking and publishing reasoning presets…")
+            return self.registration.reasoning(model, data)
         if action == "rename":
             title = display_name(data.get("displayName"))
             label = title or model.title
             if data.get("openWebUI") is True:
                 if not connected or model.status != "serving" or model.alias not in model.weights:
-                    raise Problem("Start the model and connect Open WebUI before updating its name.")
+                    raise Problem(
+                        "Start the model and connect Open WebUI before updating its name."
+                    )
                 self.progress("Updating the base model name in Open WebUI…")
                 self.registration.rename(model, label)
             self.save_name(model.name, title)
@@ -229,6 +249,8 @@ class Operations:
             )
             return f"Updated {model.name}. Start it to use the new settings."
         if action == "delete":
+            if any(other.variant_of == model.name for other in models.values()):
+                raise Problem("Keep this base model while a GB10 variant uses its endpoint.")
             self.progress(f"Deleting {model.title}…")
             runtime.check_managed(model)
             runtime.docker("rm", model.id, timeout=30)
@@ -239,9 +261,10 @@ class Operations:
             self.progress(f"Checking {model.title} and the adapter…")
             plan = compose_lora.Plan(model, data.get("adapter"))
             result = plan.apply(self, data.get("confirmation"))
-            if connected and plan.running:
-                result = self.sync_webui(model, result, create=False)
-            return result
+            if not plan.running:
+                return result
+            selected = plan.replacement if model.restart_policy == "unless-stopped" else None
+            return self.finish_activation(model, result, connected=connected, selected=selected)
         if action in ("load_lora", "unload_lora"):
             self.progress(f"Updating adapters on {model.title}…")
             result = adapters.change(model, data.get("adapter"), unload=action == "unload_lora")
@@ -276,12 +299,49 @@ class Operations:
         if model.status not in allowed[action]:
             raise Problem(f"{model.title} changed state. Refresh and retry.")
         donors = [models[i] for i in ids]
+        reserved = model.budget or 0
+        for peer in models.values():
+            if peer.id == target or peer.id in ids or not (peer.active or peer.status == "paused"):
+                continue
+            if model.variant_of == peer.name or peer.variant_of == model.name:
+                raise Problem(
+                    "These variants share an endpoint. Switch away from the running one first."
+                )
+            if peer.status != "sleeping":
+                reserved += peer.budget or 0
+        limit = runtime.budget_limit()
+        if limit and model.status != "serving" and round(reserved * 100, 6) > limit:
+            raise Problem(
+                f"Combined memory budget exceeds this host’s {limit}% limit. "
+                "Use Switch to stop another model or reduce the budget."
+            )
         for old in donors:
             if old.status != "serving":
                 raise Problem(f"{old.title} changed state. Review the switch and retry.")
+            if runtime.auto_restore() and old.requests is None:
+                raise Problem(
+                    f"Cannot confirm {old.title} is idle. Check its metrics before switching."
+                )
             self.check_idle(old)
         result = self.activate(model, donors)
-        return self.sync_webui(model, result, create=model.managed) if connected else result
+        selected = model if model.managed or model.compose_service else None
+        return self.finish_activation(model, result, connected=connected, selected=selected)
+
+    def finish_activation(self, model, result, *, connected, selected):
+        # A healthy server can serve requests even if Docker cannot save its policy.
+        policy_failed = False
+        if runtime.auto_restore() and selected:
+            self.progress("Saving the selected model for restart…")
+            try:
+                runtime.select_restart(selected)
+            except Problem as error:
+                policy_failed = True
+                result += f" Restart policy update failed. {error}"
+        if connected:
+            result = self.sync_webui(model, result, create=model.managed)
+        if policy_failed:
+            raise Problem(result)
+        return result
 
     def sync_webui(self, model, result, *, create):
         # A provider error must not roll back a healthy container switch.
@@ -358,7 +418,7 @@ class Operations:
         timeout = self.timeout
         if timeout is None:
             # The first NemoChonk start downloads about 63 GB before compiling kernels.
-            timeout = 7200 if model.profile == "nemochonk" else 900
+            timeout = 7200 if model.profile.startswith("nemochonk") else 900
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             current = read_one(model.id)
@@ -372,7 +432,10 @@ class Operations:
 
 
 def read_one(ident):
-    return Model.from_docker(runtime.inspect(ident)[0]).probe(full=False)
+    model = Model.from_docker(runtime.inspect(ident)[0])
+    if model.unverified:
+        raise Problem("The GB10 image pin changed. Verify the running engine before retrying.")
+    return model.probe(full=False)
 
 
 def stop(model):

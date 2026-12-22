@@ -1,0 +1,8 @@
+*
+!mistral/
+!mistral/**
+!gb10/
+!gb10/scripts/
+!gb10/scripts/constraints.txt
+!gb10/LICENSE
+!gb10/NOTICE

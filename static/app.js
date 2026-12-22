@@ -17,7 +17,7 @@ const isStopped = m => ['stopped', 'failed'].includes(m.status);
 const canSaveAdapter = m => state?.login && m.compose_service && !m.ephemeral &&
   (m.status === 'stopped' || isServing(m));
 const canStart = m => ['stopped', 'failed', 'sleeping'].includes(m.status);
-const canStop = m => !['stopped', 'failed', 'dead', 'paused'].includes(m.status) && !m.ephemeral;
+const canStop = m => !['stopped', 'failed', 'dead', 'paused'].includes(m.status) && !m.ephemeral && !m.unverified;
 const modelById = id => state?.models.find(m => m.id === id);
 const activePeers = m => state.models.filter(peer => peer.id !== m.id && isServing(peer) && canStop(peer));
 const webui = () => storage.read('webui') || state?.webui || '';
@@ -159,11 +159,19 @@ function statusBadge(m) {
     <span class="requests">${requestLabel(m.requests)}</span></span>`;
 }
 
+function linked(m, p) {
+  return m.variant_of === p.name || p.variant_of === m.name;
+}
+
+const unverifiedPeer = m => state.models.find(p => p.unverified && linked(m, p));
+
 function card(m, group, art) {
   const title = esc(m.title);
   const grouped = group.members.length > 1;
   const serving = isServing(m);
   const peers = activePeers(m);
+  const peer = unverifiedPeer(m);
+  const blocked = m.unverified || (peer && !isStopped(peer));
   const disabled = state.job || pending || offline ? 'disabled' : '';
   const context = m.context && m.context % 1024 === 0 ? (m.context / 1024) + 'K' : m.context?.toLocaleString();
   const buttons = [];
@@ -171,9 +179,9 @@ function card(m, group, art) {
     buttons.push(`<button data-click="switch" class="secondary" ${disabled}>${icon('swap',17)}Serve only</button>`);
   } else if (serving && webui()) {
     buttons.push(`<a class="secondary" href="${esc(chatURL(weight(m)))}" target="_blank" rel="noopener noreferrer">${icon('chat',16)}Open chat</a>`);
-  } else if (canStart(m)) {
+  } else if (canStart(m) && !blocked) {
     const verb = m.status === 'sleeping' ? 'Wake' : 'Start';
-    buttons.push(`<button data-click="start" class="primary" title="${verb} without stopping other models" ${disabled}>${icon('play',17)}${verb}</button>`);
+    if (!peers.some(p => linked(m, p))) buttons.push(`<button data-click="start" class="primary" title="${verb} without stopping other models" ${disabled}>${icon('play',17)}${verb}</button>`);
     if (peers.length) {
       buttons.push(`<button data-click="switch" class="secondary" title="Choose which models to stop first" ${disabled}>${icon('swap',17)}Switch</button>`);
     }
@@ -206,6 +214,7 @@ function card(m, group, art) {
           ${canSaveAdapter(m) ? `<button class="add-lora subtle" data-click="add-lora" aria-label="Add LoRA adapter to ${title}" title="Add LoRA adapter" ${disabled}>${icon('plus',14)}LoRA</button>` : ''}
         </dd></div>
       </dl>
+      ${m.unverified || peer ? '<p class="warning">GB10 engine is read-only. Restore its approved image pin on the host.</p>' : ''}
       <div class="card-bottom">${buttons.join('')}</div>
     </div>`;
 }
@@ -256,7 +265,7 @@ function render() {
     const {requests, ...details} = m;
     node.toggleAttribute('data-busy', !offline && isServing(m) && requests > 0);
     const key = JSON.stringify([details, hue, group.name, group.members.length, group.members.filter(isServing).length,
-      activePeers(m).length, gpu.total, !!job, pending, offline, storage.read('weight.'+m.name), webui(), state.registration]);
+      activePeers(m).length, unverifiedPeer(m)?.status, gpu.total, !!job, pending, offline, storage.read('weight.'+m.name), webui(), state.registration]);
     if (node.renderKey === key || node.querySelector('.menu')) {
       const count = node.querySelector('.requests');
       const label = requestLabel(requests);
@@ -314,6 +323,9 @@ async function refresh(manual = false) {
     else $('#cards').innerHTML = '';
   } finally {
     polling = false;
+    // Wait for the first inventory so the dialog includes host settings.
+    // Browser preferences remain available if the inventory request fails.
+    $('[data-click=settings]').disabled = false;
     if (manual) setTimeout(() => $('.refresh').classList.remove('spinning'), 500);
     schedule();
   }
@@ -362,11 +374,14 @@ function forecastMemory(m, release = []) {
     (other.id === m.id || (!canStart(other) && other.status !== 'dead')));
   const total = active.reduce((sum,item) => sum + (item.budget || 0), 0);
   const available = state.gpu.available;
-  const warning = total > 1 || (!release.length && !isServing(m) && available != null && budget(m) > available);
+  const overLimit = !isServing(m) && state.budget_limit && total * 100 > state.budget_limit + 1e-6;
+  const warning = !!overLimit || total > 1 || (!release.length && !isServing(m) && available != null && budget(m) > available);
   const line = $('#forecast');
   line.classList.toggle('warning', warning);
   line.textContent = (active.every(p => p.budget) ? 'Combined memory budget after change · ' + percent(total) + '. ' : '') +
-    (warning ? 'This may exceed available memory. Stop another model first.' : '');
+    (overLimit ? 'This host allows ' + state.budget_limit + '%. Use Switch to stop another model or reduce the budget.' :
+      warning ? 'This may exceed available memory. Stop another model first.' : '');
+  return !!overLimit;
 }
 
 function startModel(m) {
@@ -376,10 +391,11 @@ function startModel(m) {
   popup(verb + ' ' + m.title, `<p>${wake ? 'Restore the weights for' : 'Load the weights for'}
     <strong>${esc(m.repo)}</strong> in <strong>${esc(m.name)}</strong>.</p>
     ${others.length ? `<p>${others.map(other => esc(other.title)).join(', ')} will keep running.</p>` : ''}
-    ${!wake && (!m.started || m.started.startsWith('0001-')) ? '<p>The first start may download files and take several minutes.</p>' : ''}
+    ${!wake && m.offline ? '<p>This model uses cached files only. Missing files will stop startup.</p>' :
+      !wake && (!m.started || m.started.startsWith('0001-')) ? '<p>The first start may download files and take several minutes.</p>' : ''}
     <p class="hint" id="forecast"></p>
     ${actions(verb + ' model')}`, () => submit({action:wake ? 'wake' : 'start', id:m.id}));
-  forecastMemory(m);
+  modal.querySelector('[type=submit]').disabled = forecastMemory(m);
 }
 
 function switchModel(m) {
@@ -389,11 +405,12 @@ function switchModel(m) {
   const replacingVariant = !serving && members.some(isServing);
   const verb = m.status === 'sleeping' ? 'Wake' : 'Start';
   const title = serving ? 'Serve only ' + m.title : 'Switch to ' + m.title;
+  const shared = peers.some(p => linked(m, p));
   popup(title, `${members.length > 1 ? `<p><strong>${esc(m.name)}</strong> · ${esc(m.repo)}</p>` : ''}
     <p>${serving ? 'Keep this model running and stop the selected containers.'
-    : 'Select the containers to stop before loading this model. Clear all to run alongside them.'}</p>
+    : shared ? 'Stop the other variant to reuse its API port, model ID and Open WebUI connection.' : 'Select the containers to stop before loading this model. Clear all to run alongside them.'}</p>
     ${peers.map(p => `<label class="choice"><input name="release" type="checkbox" value="${p.id}"
-      ${!replacingVariant || members.includes(p) ? 'checked' : ''}>
+      ${!replacingVariant || members.includes(p) || linked(m,p) ? 'checked' : ''} ${linked(m,p) ? 'required' : ''}>
       <span>${esc(p.title)}<small>${esc(p.name)}</small></span><small>${size(budget(p))}</small></label>`).join('')}
     <p class="hint" id="forecast"></p>
     ${actions('Switch')}`, form => {
@@ -402,10 +419,10 @@ function switchModel(m) {
   });
   const forecast = () => {
     const release = new FormData(modal.querySelector('form')).getAll('release');
-    forecastMemory(m, release);
+    const overLimit = forecastMemory(m, release);
     const btn = modal.querySelector('[type=submit]');
     btn.textContent = serving ? 'Stop selected' : release.length ? 'Switch model' : verb + ' model';
-    btn.disabled = serving && !release.length;
+    btn.disabled = overLimit || (serving && !release.length) || peers.some(p => linked(m,p) && !release.includes(p.id));
   };
   modal.querySelector('form').onchange = forecast;
   forecast();
@@ -512,6 +529,45 @@ function weights(m) {
   }
   update();
 }
+async function reasoningPresets(m) {
+  popup('Reasoning presets', '<p>Checking the provider and current Open WebUI settings…</p>');
+  const loading = modal.querySelector('form');
+  let preview;
+  try {
+    preview = await request('reasoning/preview', {id:m.id});
+  } catch (e) {
+    if (modal.open && modal.contains(loading))
+      popup('Reasoning presets', `<p class="warning">${esc(e.message)}</p>`);
+    return;
+  }
+  if (!modal.open || !modal.contains(loading)) return;
+  const {menu, installed, revision, otherControls} = preview;
+  const keys = Object.keys(menu.options);
+  const effort = params => params.reasoning_effort ?? (params.chat_template_kwargs?.enable_thinking ? 'on' : 'off');
+  const title = installed ? 'Update presets' : 'Publish presets';
+  popup('Reasoning presets', `<p>${installed ? 'Edit the existing' : 'Add a'} reasoning menu for
+      <strong>${esc(m.title)}</strong> in Open WebUI. It uses the running model without a restart.</p>
+    <div class="preset-list">
+      <div class="preset-line"><strong>Default</strong><strong>Chat label</strong><strong>Effort</strong></div>
+      ${keys.map(key => `<div class="preset-line">
+        <input type="radio" name="default" value="${esc(key)}" aria-label="Default to ${esc(key)}" ${menu.default === key ? 'checked':''}>
+        <input name="label-${esc(key)}" aria-label="Label for ${esc(key)}" required maxlength="32" value="${esc(menu.options[key].label)}">
+        <code>${esc(effort(menu.options[key].params))}</code>
+      </div>`).join('')}
+    </div>
+    <p class="hint">All users of this base model see the menu. Previously selected options keep their IDs.
+      ${otherControls ? `Keeps ${otherControls} other control(s), ` : 'Keeps '}prompts, model settings and access grants.</p>
+    <p role="alert" class="warning"></p>
+    ${actions(title)}`, fields => {
+      const labels = Object.fromEntries(keys.map(k => [k, fields.get('label-'+k).trim()]));
+      if (Object.values(labels).some(v => !v) || new Set(Object.values(labels).map(v => v.toLowerCase())).size !== keys.length) {
+        modal.querySelector('[role=alert]').textContent = keys.length === 2 ? 'Enter two different labels.' : 'Enter three different labels.';
+        return;
+      }
+      submit({action:'reasoning', id:m.id, revision, default:fields.get('default'), labels});
+    });
+}
+
 function renameModel(m) {
   const canSync = isServing(m) && m.internal_url && m.has_key && m.listed &&
     state.registration?.connected && m.weights.includes(m.alias);
@@ -535,7 +591,7 @@ function piModelJSON(m) {
   const id = weight(m);
   const entry = {id, name:id === m.alias ? m.title : `${m.title} · ${id}`};
   if (Number.isInteger(m.context) && m.context > 0) entry.contextWindow = m.context;
-  if (m.profile === 'nemochonk') {
+  if (m.profile?.startsWith('nemochonk')) {
     entry.input = ['text', 'image'];
     entry.reasoning = true;
     // Mistral 5 accepts low, high and max. Pi hides levels mapped to null.
@@ -564,7 +620,12 @@ function showDetails(m) {
   const pi = piModelJSON(m);
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
-    ...(m.profile === 'nemochonk' ? [['Launch profile', 'Mistral · NemoChonk Nano']] : []),
+    ...(m.profile?.startsWith('nemochonk') ? [['Launch profile', state.profiles?.[m.profile] || (m.unverified ? m.profile : 'Mistral · NemoChonk Nano')]] : []),
+    ...(m.profile === 'qwen35' ? [['Launch profile', 'Qwen3.5 · native reasoning and tools']] : []),
+    ...(m.draft_tokens ? [['MTP draft tokens', m.draft_tokens], ['Batch token limit', m.batch_tokens.toLocaleString()]] : []),
+    ['Docker restart', m.restart_policy || 'no'],
+    ['Hugging Face', m.offline ? 'Cached files only' : 'Downloads allowed'],
+    ...(m.variant_of ? [['Shares endpoint with', m.variant_of]] : []),
     ['Model ID', weight(m)],
     ...(m.access ? [['API access', accessLabels[m.access]]] : []),
     ['API endpoint', m.endpoint && `http://${m.endpoint.join(':')}/v1`],
@@ -581,9 +642,10 @@ function showDetails(m) {
       <button type="button" class="secondary" data-click="copy-pi" data-copy="${esc(pi)}">${icon('copy',16)}Copy Pi JSON</button>
     </details>
     <p class="hint">The memory budget is set by vLLM’s GPU memory utilization flag. Actual usage varies.</p>
-    ${!canManage(m) && !m.ephemeral ? '<p class="hint">To edit or delete this model, use its original Docker or Compose configuration.</p>' : ''}
+    ${m.unverified ? '<p class="warning">Verify the GB10 image and restore its approved pin. Switch still counts the running engine’s memory budget.</p>' :
+      !canManage(m) && !m.ephemeral ? '<p class="hint">To edit or delete this model, use its original Docker or Compose configuration.</p>' : ''}
     ${m.ephemeral ? '<p class="warning">Auto-remove is enabled. Stop is disabled to keep the container.</p>' : ''}
-    ${!m.sleep_supported ? '<p class="hint">Use Stop to release memory. Sleep needs a private, sleep-enabled vLLM server.</p>' : ''}`);
+    ${!m.unverified && !m.sleep_supported ? '<p class="hint">Use Stop to release memory. Sleep needs a private, sleep-enabled vLLM server.</p>' : ''}`);
 }
 function toggleMenu(button, m) {
   const node = button.closest('article');
@@ -592,13 +654,19 @@ function toggleMenu(button, m) {
   button.setAttribute('aria-expanded', 'true');
   const menu = document.createElement('div');
   menu.className = 'menu';
-  const disabled = !isStopped(m) || state.job || pending || offline ? 'disabled' : '';
+  const disabled = !isStopped(m) || unverifiedPeer(m) || state.job || pending || offline ? 'disabled' : '';
   menu.innerHTML = `<button data-click="details">${icon('info',17)}Model details</button>
-    ${m.default_title ? `<button data-click="rename" ${state.job || pending || offline ? 'disabled' : ''}>${icon('edit',17)}Rename model</button>` : ''}
+    ${m.default_title && !m.unverified ? `<button data-click="rename" ${state.job || pending || offline ? 'disabled' : ''}>${icon('edit',17)}Rename model</button>` : ''}
     ${canManage(m) ? `<button data-click="edit" ${disabled}>${icon('edit',17)}Edit model</button>` : ''}
     <button data-click="family">${icon('layers',17)}Model family</button>
     ${canSaveAdapter(m) ? `<button data-click="add-lora" ${state.job?'disabled':''}>${icon('plus',17)}Add LoRA adapter</button>` : ''}
     ${isServing(m) && webui() ? `<a href="${esc(chatURL(weight(m)))}" target="_blank" rel="noopener noreferrer">${icon('chat',17)}Open chat ${icon('external',14)}</a>` : ''}
+    ${state.login && !state.restricted && m.profile === 'nemochonk' && m.managed && m.access === 'webui' && m.has_key && !m.lora_rank &&
+      Object.keys(state.profiles || {}).length && !state.models.some(p => p.variant_of === m.name) ?
+      `<button data-click="variant" ${state.job || pending || offline ? 'disabled':''}>${icon('plus',17)}Add GB10 variant</button>` : ''}
+    ${isServing(m) && m.internal_url && m.listed && m.has_key && state.registration?.connected &&
+      state.reasoning_repos?.includes(m.repo.toLowerCase()) ?
+      `<button data-click="reasoning" ${state.job || pending || offline ? 'disabled':''}>${icon('settings',17)}Reasoning presets</button>` : ''}
     ${isServing(m) && m.internal_url && state.registration?.connected ? `<button data-click="register" ${state.job?'disabled':''}>${icon('plus',17)}Register in Open WebUI</button>` : ''}
     <button data-click="copy" data-copy="${esc(weight(m))}">${icon('copy',17)}Copy model ID</button>
     <button data-click="copy-pi" data-copy="${esc(piModelJSON(m))}">${icon('code',17)}Copy Pi JSON</button>
@@ -629,6 +697,11 @@ function settings() {
     </div>
     <button class="subtle" data-click="connect" type="button">${link.connected ? 'Manage' : 'Connect'}</button>
   </div>` : ''}
+    ${Object.keys(state?.services || {}).length ? `<details class="pi-config"><summary>Shared services</summary><dl>
+      ${Object.entries(state.services).map(([name, status]) => `<div><dt>${esc(name)}</dt><dd>${esc(status)}</dd></div>`).join('')}
+      </dl><p class="hint">Compose manages these services. Status reflects the last refresh.</p></details>` : ''}
+    ${state?.restore_selected ? '<p class="hint">Docker restores the last model started here after reboot, unless you stopped it.</p>' : ''}
+    ${state?.budget_limit ? `<p class="hint">Combined model memory budget limit on this host · ${esc(state.budget_limit)}%</p>` : ''}
     <label class="field">Open WebUI URL
     <input type="url" name="url" placeholder="${esc(state?.webui || 'http://localhost:3000')}" value="${esc(storage.read('webui'))}">
     <span class="hint">For chat links only. Leave blank to use the detected URL.</span></label>
@@ -773,6 +846,7 @@ function adapterPicker(form, model = null, persistent = false) {
       rows.delete(row);
       row.remove();
       addButton.hidden = false;
+      form.dispatchEvent(new Event('adapterschange'));
     };
     rows.set(row, {
       recheck: () => update(adapter),
@@ -940,50 +1014,97 @@ function setupAccess(form, model) {
   };
 }
 
+const qwen35Repo = 'Qwen/Qwen3.5-4B';
 const launchProfile = `<label class="field">Launch profile<select name="profile">
   <option value="standard">Standard · Safetensors</option>
   <option value="nemochonk">Mistral · NemoChonk Nano (GB10)</option>
+  <option value="qwen35">Qwen3.5 4B · reasoning and tools</option>
 </select></label>
-<p class="hint profile-note" hidden>Requires a vLLM build with Mistral 5 support. Includes tool calling, reasoning and MTP. Start this model alone the first time. The weights take about 63 GB.</p>`;
+<p class="hint profile-note" hidden>Requires a vLLM build with Mistral 5 support. Includes tool calling, reasoning and MTP. Start this model alone the first time. The weights take about 63 GB.</p>
+<div class="pair gb10-tuning" hidden>
+  <label class="field">MTP draft tokens<select name="draftTokens" disabled>
+    <option>1</option><option>2</option><option>3</option>
+  </select></label>
+  <label class="field">Batch token limit<select name="batchTokens" disabled>
+    <option value="4096">4,096</option><option value="8192">8,192</option>
+  </select></label>
+</div>`;
 
-function setupProfile(form, nemoRepo, model) {
-  const {profile, repo, budget, context} = form.elements;
+function setupProfile(form, nemoRepo, model, gb10) {
+  const {profile, repo, budget, context, image} = form.elements;
   const name = form.elements.namedItem('name');
   const note = form.querySelector('.profile-note');
+  const tuning = form.querySelector('.gb10-tuning');
+  form.elements.draftTokens.value = String(model?.draft_tokens ?? 3);
+  form.elements.batchTokens.value = String(model?.batch_tokens ?? 8192);
+  const stockHelp = note.textContent;
+  const hasVariant = model && state.models.some(peer => peer.variant_of === model.name);
+  const variants = gb10 && !model?.lora_rank && !hasVariant ? state.profiles || {} : {};
+  for (const [value, title] of Object.entries(variants)) profile.add(new Option(title, value));
+  const stock = [...image.options].find(o => o.value !== gb10);
+  let stockImage = model?.image !== gb10 && model?.image || stock?.value;
   let customName = false;
   if (name) name.oninput = () => customName = true;
-  profile.value = model?.profile || 'standard';
+  profile.value = model?.profile || (stock ? 'standard' : Object.keys(variants)[0]);
   const matches = () => repo.value.trim().toLowerCase() === nemoRepo.toLowerCase();
+  const matchesQwen = () => repo.value.trim().toLowerCase() === qwen35Repo.toLowerCase();
+  const isNemo = () => profile.value.startsWith('nemochonk');
+  const optimized = () => Object.hasOwn(variants, profile.value);
   const update = () => {
-    const nemo = profile.value === 'nemochonk';
-    note.hidden = !nemo;
+    const nemo = isNemo(), fast = optimized();
+    note.hidden = !nemo && profile.value !== 'qwen35';
+    form.querySelector('.cache-only').hidden = fast;
+    tuning.hidden = !fast;
+    for (const select of tuning.querySelectorAll('select')) select.disabled = !fast;
+    note.textContent = profile.value === 'qwen35' ? 'Separates reasoning from the answer and enables Qwen tool calling. Use a recent vLLM image.' :
+      fast ? 'Uses the pinned local image and read-only NemoChonk checkpoint. Quantizes at startup. No extra weights download. Run alone first.' : stockHelp;
+    for (const option of image.options) option.disabled = (option.value === gb10) !== fast;
+    if (fast) image.value = gb10;
+    else if (image.value === gb10 && stockImage) image.value = stockImage;
     if (name && !customName) {
       const base = repo.value.trim().split('/').pop().toLowerCase().replace(/[^a-z0-9]+/g,'-');
-      name.value = nemo ? 'vllm-nemochonk-nano-95b-a7b' : base ? ('vllm-' + base).slice(0,63) : '';
+      name.value = fast ? 'vllm-' + profile.value : nemo ? 'vllm-nemochonk-nano-95b-a7b' : base ? ('vllm-' + base).slice(0,63) : '';
+    }
+    const add = form.querySelector('#add-adapter');
+    if (add) {
+      add.hidden = fast || form.querySelectorAll('.adapter-editor').length >= 8;
+      form.querySelector('.adapter-note').hidden = fast;
+      profile.setCustomValidity(fast && form.querySelector('#adapters .repo-check') ? 'Remove startup adapters before selecting GB10.' : '');
     }
   };
+  form.addEventListener('adapterschange', update);
   function applyProfile() {
-    const nemo = profile.value === 'nemochonk';
-    budget.value = nemo ? 65 : budget.defaultValue;
-    context.value = nemo ? 262144 : context.defaultValue;
+    const nemo = isNemo();
+    budget.value = nemo ? 65 : profile.value === 'qwen35' ? 15 : budget.defaultValue;
+    context.value = nemo ? 262144 : profile.value === 'qwen35' ? 131072 : context.defaultValue;
     update();
   }
-  profile.querySelector('[value=nemochonk]').disabled = repo.readOnly && !matches();
+  for (const option of profile.options) {
+    option.disabled = (model?.variant_of && !Object.hasOwn(variants, option.value)) ||
+      (hasVariant && option.value !== 'nemochonk') || (!stock && !Object.hasOwn(variants, option.value)) ||
+      (option.value !== 'standard' && repo.readOnly && !(option.value === 'qwen35' ? matchesQwen() : matches()));
+  }
+  image.oninput = () => { if (!optimized()) stockImage = image.value; };
   profile.oninput = () => {
-    if (profile.value === 'nemochonk' && !matches()) {
-      repo.value = nemoRepo;
+    if ((isNemo() && !matches()) || (profile.value === 'qwen35' && !matchesQwen())) {
+      repo.value = isNemo() ? nemoRepo : qwen35Repo;
       repo.dispatchEvent(new Event('input', {bubbles:true}));
     }
     applyProfile();
   };
   repo.oninput = () => {
-    const next = matches() ? 'nemochonk' : 'standard';
+    const next = matches() ? (optimized() ? profile.value : 'nemochonk') :
+      matchesQwen() && profile.value === 'qwen35' ? 'qwen35' : 'standard';
     if (profile.value !== next) {
       profile.value = next;
       applyProfile();
     } else update();
   };
-  update();
+  if (!stock && !model && optimized()) {
+    repo.value = nemoRepo;
+    repo.readOnly = true;
+    applyProfile();
+  } else update();
 }
 
 function modelSettings(images, port, model) {
@@ -998,25 +1119,37 @@ function modelSettings(images, port, model) {
     </div>
     <p class="hint budget-hint" aria-live="polite"><strong></strong> for weights, runtime and KV cache.</p>
     <label class="field">Context window (tokens)<input type="number" name="context" value="${model ? model.context ?? '' : 32768}" min="128" max="2097152" required></label>
+    ${compose ? '' : `<label class="choice cache-only"><input type="checkbox" name="offline" ${model?.offline ? 'checked' : ''}>
+      <span>Use cached Hugging Face files only<small>Startup fails if a required model or adapter file is missing.</small></span></label>`}
     ${compose ? '' : apiFields(model)}`;
 }
 
-function trackSettings(form, model, nemoRepo) {
+function trackSettings(form, model, nemoRepo, gb10) {
   const {budget:input, port} = form.elements;
-  if (form.elements.profile) setupProfile(form, nemoRepo, model);
+  if (form.elements.profile) setupProfile(form, nemoRepo, model, gb10);
   const hint = form.querySelector('.budget-hint strong');
+  const shared = model && (model.variant_of || state.models.some(peer => peer.variant_of === model.name));
+  if (shared) {
+    port.readOnly = true;
+    form.elements.repo.readOnly = true;
+    form.querySelector('.api-access').outerHTML = '<p class="hint">The model ID, private API port and credentials are shared with the other variant.</p>';
+  }
   const updateAccess = setupAccess(form, model);
   const update = () => {
     const accessChanged = updateAccess();
     const amount = input.validity.valid && budget({budget:input.valueAsNumber / 100});
     hint.textContent = amount ? size(amount) : 'Budget';
-    if (port) {
+    if (port && !shared) {
       const taken = state.models.some(m => m.id !== model?.id && m.endpoint?.[1] === port.valueAsNumber);
       port.setCustomValidity(taken ? 'This port belongs to another model.' : '');
     }
     if (model) {
       const {image, repo, context, profile} = form.elements;
+      const {draftTokens, batchTokens} = form.elements;
       form.querySelector('[type=submit]').disabled = !accessChanged &&
+        (!draftTokens || draftTokens.disabled || (Number(draftTokens.value) === (model.draft_tokens ?? 3) &&
+          Number(batchTokens.value) === (model.batch_tokens ?? 8192))) &&
+        (!form.elements.offline || form.elements.offline.checked === !!model.offline) &&
         input.valueAsNumber === Math.round(model.budget * 100) && context.valueAsNumber === model.context &&
         (!port || port.valueAsNumber === model.endpoint?.[1]) &&
         (!profile || profile.value === (model.profile || 'standard')) &&
@@ -1029,18 +1162,19 @@ function trackSettings(form, model, nemoRepo) {
 
 function readSettings(form) {
   const data = Object.fromEntries(form);
-  for (const k of ['port','budget','context']) if (k in data) data[k] = Number(data[k]);
+  if (data.profile) data.offline = form.has('offline') || data.profile.startsWith('nemochonk-');
+  for (const k of ['port','budget','context','draftTokens','batchTokens']) if (k in data) data[k] = Number(data[k]);
   if (data.repo) data.repo = data.repo.trim();
   return data;
 }
 
 async function editModel(m) {
   const compose = !!m.compose_service;
-  let images = [], nemochonk;
+  let images = [], nemochonk, gb10;
   if (!compose) {
     popup('Edit model', '<p>Looking for local vLLM images…</p>');
     const loading = modal.querySelector('form');
-    ({images, nemochonk} = await request('images'));
+    ({images, nemochonk, gb10} = await request('images'));
     if (!modal.open || !modal.contains(loading)) return;
     if (!images.includes(m.image)) images.unshift(m.image);
   }
@@ -1074,7 +1208,7 @@ async function editModel(m) {
     }
   });
   const form = modal.querySelector('form');
-  trackSettings(form, m, nemochonk);
+  trackSettings(form, m, nemochonk, gb10);
   form.elements.budget.focus();
 }
 
@@ -1106,12 +1240,12 @@ async function deleteModel(m) {
 
 async function add() {
   popup('Add model', '<p>Looking for local vLLM images…</p>');
-  const {images, nemochonk} = await request('images');
+  const {images, nemochonk, gb10} = await request('images');
   if (!modal.open || $('#modal-title').textContent !== 'Add model') return;
   if (!images.length) return popup('Add model', '<p>No local vllm/vllm-openai images found. Install a tagged image in Docker to create a container.</p>');
   let port = 8000;
   while (state.models.some(m => m.endpoint?.[1] === port)) port++;
-  popup('Add model', `<p>Create a stopped vLLM container. Weights download on first start.</p>
+  popup('Add model', `<p>Create a stopped vLLM container. Stock profiles fetch any missing weights on first start.</p>
     ${launchProfile}
     <label class="field">Hugging Face model ID<input name="repo" required maxlength="193" placeholder="owner/model" autocomplete="off"></label>
     <label class="field">Display name
@@ -1127,7 +1261,7 @@ async function add() {
     ${actions('Add model')}`, form => {
     submit({action:'create', ...readSettings(form), adapters:readAdapters()});
   });
-  trackSettings(modal.querySelector('form'), null, nemochonk);
+  trackSettings(modal.querySelector('form'), null, nemochonk, gb10);
   const inputs = modal.querySelector('form').elements;
   const readAdapters = adapterPicker(modal.querySelector('form'));
   inputs.repo.focus();
@@ -1158,6 +1292,12 @@ document.addEventListener('click', async e => {
       case 'details': showDetails(m); break;
       case 'variants': variants(m); break;
       case 'family': editFamily(m); break;
+      case 'variant':
+        popup('Add GB10 variant', `<p>Create a stopped engine for <strong>${esc(m.title)}</strong>. It shares the original model ID, cached checkpoint, private API port and Open WebUI key. Switch between the two engines to use one at a time.</p>
+          <label class="field">Launch profile<select name="profile">${Object.entries(state.profiles).map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('')}</select></label>
+          ${actions('Add variant')}`, fields => submit({action:'variant',id:m.id,profile:fields.get('profile')}));
+        break;
+      case 'reasoning': await reasoningPresets(m); break;
       case 'rename': renameModel(m); break;
       case 'edit': await editModel(m); break;
       case 'delete': await deleteModel(m); break;

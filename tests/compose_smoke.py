@@ -90,6 +90,7 @@ def exercise(root, ops, name, peer):
                 expect(page.locator("input[value=code]")).to_be_visible()
                 expect(page.locator("input[value=before]")).to_be_visible()
                 assert runtime.inspect(name)[0]["Id"] != old
+                assert runtime.discover()[0][0].restart_policy == "unless-stopped"
                 page.keyboard.press("Escape")
                 page.get_by_role("button", name="Stop", exact=True).click()
                 page.get_by_role("button", name="Stop model", exact=True).click()
@@ -141,6 +142,7 @@ def exercise(root, ops, name, peer):
     assert (root / "compose.yaml").read_text() == modified
     model = runtime.discover()[0][0]
     assert model.weights == ["base", "before", "code"]
+    assert model.restart_policy == "unless-stopped"
     ops.run({"action": "stop", "id": model.id})
     data.update(id=model.id, adapter={"name": "offline", "source": "org/test"})
     with patch("adapters.resolve", return_value=adapters.Adapter("org/test", "org/model", 8)):
@@ -180,6 +182,8 @@ def main(root):
     path.write_text(f"""services:
   llm:
     image: node:22-bookworm-slim
+    profiles: ["models"]
+    restart: "no"
     container_name: {name}
     ports:
       - "127.0.0.1::8000"
@@ -212,9 +216,10 @@ def main(root):
     container_name: {project}-peer
     command: ["node", "-e", "setInterval(()=>0,10000)"]
 """)
-    cmd = ["docker", "compose", "-p", project, "-f", str(path)]
+    cmd = ["docker", "compose", "--profile", "models", "-p", project, "-f", str(path)]
     try:
         subprocess.run(cmd + ["up", "--pull", "never", "-d"], check=True, capture_output=True)
+        runtime.docker("update", "--restart", "unless-stopped", name)
         path.write_text(path.read_text().replace("EXAMPLE:", 'PENDING: "defer"\n      EXAMPLE:'))
         peer = runtime.inspect(project + "-peer")[0]
         with (
@@ -223,6 +228,7 @@ def main(root):
                 os.environ,
                 {
                     "VLLM_CONTAINERS": name,
+                    "VLLM_RESTORE_SELECTED": "1",
                     "VLLM_COMPOSE_FILE": str(path),
                     "VLLM_ADAPTERS_DIR": str(root / "adapters"),
                 },

@@ -112,6 +112,36 @@ class ManagedTests(unittest.TestCase):
         self.assertEqual(runtime.option(replacement, "--max-model-len"), "128000")
         self.assertEqual(runtime.option(replacement, "--load-format"), "mistral")
 
+    def test_qwen35_uses_native_tool_and_reasoning_parsers(self):
+        with self.assertRaises(Problem):
+            runtime.server_command("other/model", "example", 0.15, 131072, "qwen35")
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "repo": runtime.QWEN35_REPO, "profile": "qwen35"})
+        args = self.docker.call_args_list[1].args
+        self.assertIn("model-webui.profile=qwen35", args)
+        self.assertIn("--enable-auto-tool-choice", args)
+        self.assertEqual(runtime.option(args, "--reasoning-parser"), "qwen3")
+        self.assertEqual(runtime.option(args, "--tool-call-parser"), "qwen3_coder")
+        self.assertNotIn("--trust-remote-code", args)
+
+    def test_offline_edit_is_validated_and_persists(self):
+        with self.assertRaises(Problem):
+            self.ops.run({**self.edit, "offline": "false"})
+        self.docker.assert_not_called()
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "budget": 30, "offline": True})
+        args = self.docker.call_args_list[1].args
+        self.assertIn("HF_HUB_OFFLINE=1", args)
+        self.assertIn("HF_HUB_DISABLE_TELEMETRY=1", args)
+        self.assertIn("VLLM_NO_USAGE_STATS=1", args)
+        self.assertIn("no-new-privileges", args)
+        self.info["Config"]["Env"].append("HF_HUB_OFFLINE=1")
+        previous = runtime.Model.from_docker(self.info)
+        self.assertIs(previous.public()["offline"], True)
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        runtime.create({**self.edit, "name": previous.name}, previous=previous)
+        self.assertIn("HF_HUB_OFFLINE=1", self.docker.call_args_list[-4].args)
+
     def test_edit_preserves_identity_network_key_and_modules(self):
         folder = self.root / "demo" / "vllm"
         folder.mkdir(parents=True)

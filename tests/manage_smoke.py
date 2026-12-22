@@ -36,6 +36,8 @@ def exercise(page, base, name, history):
     expect(dialog.locator("option[value=lan]")).to_be_disabled()
     expect(dialog.locator("option[value=webui]")).to_be_disabled()
     expect(dialog.locator("[type=submit]")).to_be_disabled()
+    dialog.locator("[name=offline]").check()
+    expect(dialog.locator("[type=submit]")).to_be_enabled()
     dialog.locator("[name=budget]").fill("15")
     expect(dialog.locator(".budget-hint")).to_contain_text("18.3 GiB")
     assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
@@ -47,6 +49,7 @@ def exercise(page, base, name, history):
     expect(page.locator("article")).to_contain_text("18.3 GiB")
     after = runtime.inspect(name)[0]
     saved = runtime.Model.from_docker(after)
+    assert saved.offline
     assert saved.id != before["Id"] and saved.name == saved.alias == name
     assert (saved.context, saved.endpoint, saved.budget) == (
         32768,

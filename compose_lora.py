@@ -201,7 +201,9 @@ class ServicePlan:
             *args,
             stdin=candidate,
             timeout=timeout,
-            env={**os.environ, "COMPOSE_REMOVE_ORPHANS": "false"},
+            # Inventory must include opt-in model services. Mutations always
+            # specify a single target with --no-deps.
+            env={**os.environ, "COMPOSE_REMOVE_ORPHANS": "false", "COMPOSE_PROFILES": "*"},
         )
 
     def check_target(self):
@@ -253,6 +255,15 @@ class ServicePlan:
                 required.add(self.name)
             if not required.issubset(current.weights):
                 raise Problem("vLLM did not advertise the expected weights.")
+            # A policy failure must not roll back an otherwise successful LoRA
+            # change. Operations handles the new selection after apply succeeds.
+            self.replacement = current
+            if (
+                rollback
+                and runtime.auto_restore()
+                and self.model.restart_policy == "unless-stopped"
+            ):
+                runtime.select_restart(current)
         elif current.status != "stopped":
             raise Problem("The new container did not stay stopped.")
 

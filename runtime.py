@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import gb10
+
 
 class Problem(Exception):
     """A message safe to display in the UI."""
@@ -27,7 +29,13 @@ class CommandTimeout(Problem):
 def command(*args, timeout=8, env=None, stdin=None):
     try:
         return subprocess.run(
-            args, capture_output=True, text=True, timeout=timeout, check=True, env=env, input=stdin
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+            env=env,
+            input=stdin,
         ).stdout.strip()
     except FileNotFoundError:
         raise Problem(f"{args[0]} is not installed or is missing from PATH.") from None
@@ -79,7 +87,9 @@ def hardware():
         gpu.update(name=name, util=numeric(load), temp=numeric(temp), power=numeric(power))
         if numeric(total) and numeric(free) is not None:
             gpu.update(
-                total=numeric(total) / 1024, available=numeric(free) / 1024, kind="GPU memory"
+                total=numeric(total) / 1024,
+                available=numeric(free) / 1024,
+                kind="GPU memory",
             )
             if len(rows) > 1:
                 gpu["name"] += " · GPU 0"
@@ -176,14 +186,16 @@ def pretty(alias, repo=""):
     leaf = alias.split("/")[-1]
     label = re.sub(r"^vllm[-_]+", "", leaf, flags=re.IGNORECASE) or leaf
     upstream = repo.split("/")[-1]
-    for candidate in (upstream, re.sub(r"[-_]preview$", "", upstream, flags=re.IGNORECASE)):
+    for candidate in (
+        upstream,
+        re.sub(r"[-_]preview$", "", upstream, flags=re.IGNORECASE),
+    ):
         if candidate and re.sub(r"[^a-z0-9]+", "-", candidate.lower()) == label.lower():
             label = candidate
             break
     words = label.replace("_", " ").replace("-", " ").split()
     return " ".join(
-        w.upper() if re.fullmatch(r"a?\d+[bm]", w.lower()) else w[:1].upper() + w[1:]
-        for w in words
+        w.upper() if re.fullmatch(r"a?\d+[bm]", w.lower()) else w[:1].upper() + w[1:] for w in words
     )
 
 
@@ -220,6 +232,12 @@ class Model:
     removable: list[str] = field(default_factory=list)
     listed: bool = False
     compose_service: str | None = None
+    restart_policy: str = "no"
+    variant_of: str | None = None
+    unverified: bool = False
+    offline: bool = False
+    draft_tokens: int = 3
+    batch_tokens: int = 8192
 
     @classmethod
     def from_docker(cls, c):
@@ -228,8 +246,12 @@ class Model:
         env = dict(s.split("=", 1) for s in cfg["Env"] or [] if "=" in s)
         name = c["Name"].lstrip("/")
         labels = cfg.get("Labels") or {}
-        managed = labels.get("model-webui.created") == "true" and not any(
-            k.startswith("com.docker.compose.") for k in labels
+        is_gb10 = gb10.declared(c)
+        unverified = cfg["Image"] == gb10.IMAGE and not gb10.recognized(c)
+        managed = (
+            not unverified
+            and labels.get("model-webui.created") == "true"
+            and not any(k.startswith("com.docker.compose.") for k in labels)
         )
         mode = host["NetworkMode"]
         pos = args[2:] if args[:2] == ["vllm", "serve"] else args
@@ -239,20 +261,42 @@ class Model:
             else name
         )
         repo = option(args, "--model", default_repo)
+        if repo == gb10.SNAPSHOT and is_gb10:
+            repo = gb10.CHECKPOINT
         alias = option(args, "--served-model-name", repo)
         context = numeric(option(args, "--max-model-len"))
         rank = numeric(option(args, "--max-lora-rank", 16)) if "--enable-lora" in args else 0
-        live = env.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "").strip().lower() in ("1", "true")
+        live = env.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "").strip().lower() in (
+            "1",
+            "true",
+        )
         library = os.environ.get("VLLM_ADAPTERS_DIR")
         status = {
             "created": "stopped",
             "exited": "failed" if state.get("ExitCode") not in (0, 137, 143) else "stopped",
             "dead": "dead",
         }.get(state["Status"], state["Status"])
+        variant_of = labels.get("model-webui.variant-of") if is_gb10 else None
+        drafts, batch = 3, 8192
+        if is_gb10:
+            try:
+                # The command is checked for an exact match again before any edit.
+                speculative = json.loads(option(args, "--speculative-config", "{}"))
+                drafts = int(speculative.get("num_speculative_tokens", drafts))
+                batch = int(option(args, "--max-num-batched-tokens", batch))
+            except (TypeError, ValueError, AttributeError, OverflowError):
+                drafts, batch = 3, 8192
+        title = pretty(alias, repo)
+        if variant_of:
+            title += " · GB10 " + labels["model-webui.profile"].split("-")[-1].upper()
+        restart = host.get("RestartPolicy") or {}
+        policy = restart.get("Name") or "no"
+        if policy == "on-failure" and restart.get("MaximumRetryCount"):
+            policy += f":{restart['MaximumRetryCount']}"
         return cls(
             id=c["Id"],
             name=name,
-            title=pretty(alias, repo),
+            title=title,
             image=cfg["Image"],
             repo=repo,
             alias=alias,
@@ -262,10 +306,12 @@ class Model:
             context=int(context) if context else None,
             ephemeral=host["AutoRemove"],
             sleep_enabled="--enable-sleep-mode" in args,
-            key=option(args, "--api-key", env.get("VLLM_API_KEY", "")),
+            key="" if unverified else option(args, "--api-key", env.get("VLLM_API_KEY", "")),
             weights=[alias],
             managed=managed,
-            profile=labels.get("model-webui.profile", "standard") if managed else "standard",
+            profile=labels.get("model-webui.profile", "standard")
+            if managed or is_gb10
+            else "standard",
             api_network=mode if managed and mode not in ("bridge", "default") else None,
             started=state.get("StartedAt", ""),
             restarts=c.get("RestartCount", 0),
@@ -279,7 +325,13 @@ class Model:
                 for mount in c.get("Mounts", [])
             ),
             fixed_adapters=startup_adapters(args),
-            compose_service=compose_service(labels),
+            compose_service=None if unverified else compose_service(labels),
+            restart_policy=policy,
+            variant_of=variant_of,
+            unverified=unverified,
+            offline=env.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "yes", "on", "true"),
+            draft_tokens=drafts,
+            batch_tokens=batch,
         )
 
     @property
@@ -321,9 +373,15 @@ class Model:
                 "removable",
                 "listed",
                 "compose_service",
+                "restart_policy",
+                "variant_of",
+                "unverified",
+                "offline",
             )
         }
         result["has_key"] = bool(self.key)
+        if self.profile in gb10.PROFILES:
+            result.update(draft_tokens=self.draft_tokens, batch_tokens=self.batch_tokens)
         result["default_title"] = self.title
         result["display_name"] = (display_names or {}).get(self.name, "")
         result["title"] = result["display_name"] or self.title
@@ -331,7 +389,13 @@ class Model:
 
     @property
     def active(self):
-        return self.status in ("running", "serving", "loading", "sleeping", "restarting")
+        return self.status in (
+            "running",
+            "serving",
+            "loading",
+            "sleeping",
+            "restarting",
+        )
 
     def request(self, path, *, post=False, body=None):
         if not self.endpoint:
@@ -387,7 +451,7 @@ class Model:
             self.repo = base["root"]
 
     def probe(self, full=True):
-        if self.status != "running" or not self.endpoint:
+        if self.unverified or self.status != "running" or not self.endpoint:
             return self
         if self.sleeping():
             self.status = "sleeping"
@@ -419,7 +483,8 @@ class Model:
 
 
 IMAGE = "vllm/vllm-openai"
-NEMOCHONK_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+NEMOCHONK_REPO = gb10.CHECKPOINT
+QWEN35_REPO = "Qwen/Qwen3.5-4B"
 WEBUI_IMAGE = "ghcr.io/open-webui/open-webui"
 LAN_NETWORKS = tuple(
     ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -431,21 +496,33 @@ def inspect(*ids):
 
 
 def discover(probe=True):
-    ids, webids = [], []
+    ids, gb10_ids, webids = [], [], []
     allowed = set(os.environ.get("VLLM_CONTAINERS", "").split(",")) - {""}
     target = os.environ.get("OPEN_WEBUI_CONTAINER")
-    lines = docker("ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.Image}}")
+    # Docker can display an image ID instead of the original tag after a retag.
+    lines = docker(
+        "ps",
+        "--all",
+        "--no-trunc",
+        "--format",
+        '{{.ID}} {{.Names}} {{.Image}} {{.Label "local.switch.runtime"}}',
+    )
     for line in lines.splitlines():
-        ident, name, image = line.split(" ", 2)
+        ident, name, detail = line.split(" ", 2)
+        image, _, label = detail.partition(" ")
         repo = image.split("@")[0].split(":")[0].removeprefix("docker.io/")
         if (target and name == target) or (not target and repo == WEBUI_IMAGE):
             webids.append(ident)
         elif (allowed and name in allowed) or (not allowed and repo == IMAGE):
             ids.append(ident)
+        elif not allowed and (image == gb10.IMAGE or label == gb10.RUNTIME):
+            gb10_ids.append(ident)
     models, webui, network = [], None, None
-    containers = inspect(*ids, *webids)
+    containers = inspect(*ids, *gb10_ids, *webids)
     for c in containers:
-        if c["Id"] in ids:
+        if c["Id"] in ids or c["Id"] in gb10_ids:
+            if c["Id"] in gb10_ids and not gb10.declared(c):
+                continue
             models.append(Model.from_docker(c))
         elif c["State"]["Status"] == "running" and not webui:
             addr = address(c, 8080)
@@ -460,11 +537,17 @@ def discover(probe=True):
     if network:
         by_id = {c["Id"]: c for c in containers}
         for model in models:
+            if model.unverified:
+                continue
             c = by_id[model.id]
             if network in c["NetworkSettings"]["Networks"]:
                 port = int(numeric(option(c["Config"]["Cmd"] or [], "--port")) or 8000)
-                model.internal_url = f"http://{model.name}:{port}/v1"
                 aliases = c["NetworkSettings"]["Networks"][network].get("Aliases") or []
+                # Persist the shared Docker DNS name so a newly registered provider
+                # also reaches stock when the linked engine is stopped.
+                if model.variant_of and model.variant_of not in aliases:
+                    continue
+                model.internal_url = f"http://{model.variant_of or model.name}:{port}/v1"
                 model.internal_urls = (
                     model.internal_url,
                     *(f"http://{alias}:{port}/v1" for alias in aliases),
@@ -476,6 +559,85 @@ def discover(probe=True):
     return sorted(models, key=lambda x: x.title.lower()), webui, network
 
 
+def auto_restore():
+    return os.environ.get("VLLM_RESTORE_SELECTED") == "1"
+
+
+def budget_limit():
+    """Optional host limit on combined vLLM memory fractions."""
+    setting = os.environ.get("VLLM_MAX_TOTAL_BUDGET", "")
+    if not setting:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]?|100", setting):
+        raise Problem("Use an integer from 1 to 100 for VLLM_MAX_TOTAL_BUDGET.")
+    return int(setting)
+
+
+def select_restart(model):
+    """Only the last successfully started, trusted model follows Docker on reboot."""
+    inventory = {m.id: m for m in discover(probe=False)[0]}
+    selected = inventory.get(model.id)
+    if not (
+        selected
+        and selected.name == model.name
+        and selected.status == "running"
+        and (selected.managed or selected.compose_service)
+        and not selected.ephemeral
+    ):
+        raise Problem("Model changed before the Docker restart policy could be saved.")
+    if selected.probe().status != "serving":
+        raise Problem("Model is no longer ready. Check its restart policy.")
+    changes = []
+    if selected.restart_policy != "unless-stopped":
+        changes.append((selected, "unless-stopped"))
+    for other in inventory.values():
+        if other.id == selected.id or other.restart_policy not in ("unless-stopped", "always"):
+            continue
+        if other.unverified:
+            raise Problem("Verify the GB10 image pin before changing automatic restart.")
+        if not other.ephemeral and (other.managed or other.compose_service):
+            changes.append((other, "no"))
+
+    # Save the new selection first. If clearing a peer fails, undo completed
+    # updates by container ID without stopping any running models.
+    changed = []
+    try:
+        for item, policy in changes:
+            docker("update", "--restart", policy, item.id)
+            changed.append(item)
+    except Problem as error:
+        uncertain = isinstance(error, CommandTimeout)
+        for item in changed:
+            try:
+                docker("update", "--restart", item.restart_policy, item.id)
+            except Problem:
+                uncertain = True
+        if uncertain:
+            raise Problem(f"{error} Verify Docker restart policies before rebooting.") from None
+        raise
+
+
+def services():
+    """Monitor only the configured companion containers. They have no action endpoints."""
+    names = [
+        name
+        for name in os.environ.get("VLLM_SHARED_SERVICES", "").split(",")
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)
+    ]
+    if not names:
+        return {}
+    values = dict.fromkeys(names, "missing")
+    for line in docker("ps", "-a", "--format", "{{.Names}} {{.State}} {{.Status}}").splitlines():
+        name, _, detail = line.partition(" ")
+        if name in values:
+            status, _, info = detail.partition(" ")
+            values[name] = next(
+                (s for s in ("healthy", "unhealthy", "health: starting") if f"({s})" in info),
+                status,
+            )
+    return values
+
+
 def snapshot(display_names=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
         gpu = pool.submit(hardware)
@@ -484,20 +646,30 @@ def snapshot(display_names=None):
             "models": [m.public(display_names) for m in models],
             "gpu": gpu.result(),
             "host": socket.gethostname(),
-            "webui": webui,
+            "webui": (os.environ.get("OPEN_WEBUI_PUBLIC_URL") or webui) if webui else None,
             "network": network,
             "restricted": bool(os.environ.get("VLLM_CONTAINERS")),
+            "restore_selected": auto_restore(),
+            "budget_limit": budget_limit(),
+            "services": services(),
         }
 
 
 def images():
     tags = docker("image", "ls", IMAGE, "--format", "{{.Repository}}:{{.Tag}}")
     # Keep Docker's newest-first order so new models default to the newest local build.
-    return list(
+    result = list(
         dict.fromkeys(
             tag for tag in tags.splitlines() if tag.startswith(IMAGE + ":") and "<" not in tag
         )
     )
+    if gb10.pinned():
+        try:
+            if docker("image", "inspect", "-f", "{{.Id}}", gb10.IMAGE) == gb10.pinned():
+                result.append(gb10.IMAGE)
+        except Problem:
+            pass  # A missing optional image must not prevent use of stock builds.
+    return result
 
 
 def validate_limits(budget, context):
@@ -510,7 +682,15 @@ def validate_limits(budget, context):
         raise Problem("Use 1–100% memory and a context of 128–2,097,152 tokens.")
 
 
-def server_command(repo, name, budget, context, profile="standard"):
+def server_command(repo, name, budget, context, profile="standard", *, drafts=3, batch=8192):
+    if type(drafts) is not int or drafts not in (1, 2, 3):
+        raise Problem("Choose one, two or three MTP draft tokens.")
+    if type(batch) is not int or batch not in (4096, 8192):
+        raise Problem("Choose a batch limit of 4,096 or 8,192 tokens.")
+    if (drafts, batch) != (3, 8192) and (
+        not isinstance(profile, str) or profile not in gb10.PROFILES
+    ):
+        raise Problem("Draft and batch settings require a GB10 launch profile.")
     args = [
         repo,
         "--served-model-name",
@@ -522,8 +702,27 @@ def server_command(repo, name, budget, context, profile="standard"):
     ]
     if profile == "standard":
         return [*args, "--load-format", "safetensors"]
-    if profile != "nemochonk" or repo.lower() != NEMOCHONK_REPO.lower():
+    if profile == "qwen35":
+        if repo.lower() != QWEN35_REPO.lower():
+            raise Problem("Choose the Qwen3.5 4B model for this profile.")
+        return [
+            *args,
+            "--load-format",
+            "safetensors",
+            "--reasoning-parser",
+            "qwen3",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "qwen3_coder",
+        ]
+    if not isinstance(profile, str) or (
+        (profile != "nemochonk" and profile not in gb10.PROFILES)
+        or repo.lower() != NEMOCHONK_REPO.lower()
+    ):
         raise Problem("Choose a launch profile that matches the model ID.")
+    if profile in gb10.PROFILES:
+        args[0] = gb10.SNAPSHOT
+        args.extend(gb10.tuning(batch))
     # Mistral's consolidated checkpoint uses params.json, Tekken and a separate index.
     return [
         *args,
@@ -539,7 +738,7 @@ def server_command(repo, name, budget, context, profile="standard"):
         "--reasoning-parser",
         "mistral",
         "--speculative-config",
-        '{"method":"mtp","num_speculative_tokens":3}',
+        json.dumps({"method": "mtp", "num_speculative_tokens": drafts}, separators=(",", ":")),
     ]
 
 
@@ -579,7 +778,29 @@ def api_settings(data, *, lan_ip, network, registration, previous):
     return host, shared or None, key
 
 
-def create(data, *, registration=False, previous=None, lan_ip=None):
+def create_variant(model, profile):
+    """Make an interchangeable GB10 engine. Credentials stay on this server."""
+    if not isinstance(profile, str) or profile not in gb10.PROFILES:
+        raise Problem("Choose an installed GB10 profile.")
+    if not model.endpoint or not model.budget or not model.context:
+        raise Problem("The original model has no fixed endpoint, budget or context.")
+    return create(
+        {
+            "name": model.name + "-gb10",
+            "repo": model.repo,
+            "profile": profile,
+            "image": gb10.IMAGE,
+            "budget": round(model.budget * 100),
+            "port": model.endpoint[1],
+            "context": model.context,
+            "access": "webui",
+            "network": model.api_network,
+        },
+        variant_of=model.name,
+    )
+
+
+def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=None):
     """Create a stopped server, optionally replacing a verified Switch container."""
     import adapters
 
@@ -599,23 +820,81 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
         )
     validate_limits(budget, context)
     profile = data.get("profile", previous.profile if previous else "standard")
-    command = server_command(repo, name, budget / 100, context, profile)
+    if not isinstance(profile, str):
+        raise Problem("Choose a valid launch profile.")
+    keep_tuning = previous and profile in gb10.PROFILES
+    drafts = data.get("draftTokens", previous.draft_tokens if keep_tuning else 3)
+    batch = data.get("batchTokens", previous.batch_tokens if keep_tuning else 8192)
+    command = server_command(repo, name, budget / 100, context, profile, drafts=drafts, batch=batch)
     if type(port) is not int or not 1024 <= port <= 65535:
         raise Problem("Choose a host port between 1024 and 65535.")
     if image not in images():
         raise Problem("Select an installed vLLM image.")
+    optimized = profile in gb10.PROFILES
+    offline = data.get("offline", previous.offline if previous else False)
+    if not isinstance(offline, bool):
+        raise Problem("Choose whether to use cached Hugging Face files only.")
+    offline = offline or optimized
+    if optimized != (image == gb10.IMAGE):
+        raise Problem("Select the pinned GB10 image only with a GB10 launch profile.")
+    if optimized and (data.get("adapters") or (previous and previous.fixed_adapters)):
+        raise Problem("The GB10 launch profiles do not support startup adapters.")
     models, _, network = discover(probe=False)
-    if any(
-        m.endpoint and m.endpoint[1] == port and (not previous or m.id != previous.id)
-        for m in models
-    ):
-        raise Problem("Choose a port that is not already assigned to another model.")
-    host, shared, key = api_settings(
-        data, lan_ip=lan_ip, network=network, registration=registration, previous=previous
-    )
+    variant_of = previous.variant_of if previous else variant_of
+    alias = variant_of or name
+    if variant_of:
+        base = next((m for m in models if m.name == variant_of), None)
+        if not (
+            base
+            and optimized
+            and base.managed
+            and base.profile == "nemochonk"
+            and base.name == base.alias
+            and base.repo == repo
+            and not base.lora_rank
+            and base.access == "webui"
+            and network
+            and network == base.api_network
+            and base.key
+            and base.endpoint == ("127.0.0.1", port)
+            and not data.get("apiKey")
+            and data.get("access", "webui") == "webui"
+            and data.get("network", network) == network
+            and (not previous or (previous.key == base.key and previous.api_network == network))
+        ):
+            raise Problem("The GB10 variant must share the original model’s private endpoint.")
+        host, shared, key = "127.0.0.1", network, base.key
+        command = server_command(
+            repo, alias, budget / 100, context, profile, drafts=drafts, batch=batch
+        )
+    else:
+        host, shared, key = api_settings(
+            data,
+            lan_ip=lan_ip,
+            network=network,
+            registration=registration,
+            previous=previous,
+        )
+    for m in models:
+        if previous and m.id == previous.id:
+            continue
+        if variant_of and m.name == variant_of:
+            continue
+        if previous and m.variant_of == previous.name:
+            if (
+                m.endpoint != (host, port)
+                or m.api_network != shared
+                or m.key != key
+                or m.repo != repo
+                or profile != "nemochonk"
+            ):
+                raise Problem("The GB10 variant uses this model’s endpoint and credentials.")
+            continue
+        if m.endpoint and m.endpoint[1] == port:
+            raise Problem("Choose a port that is not already assigned to another model.")
     if previous:
         info = check_managed(previous)
-        if name != previous.name or previous.alias != name:
+        if name != previous.name or previous.alias != alias:
             raise Problem("The container name and served ID must stay the same.")
         if (
             previous.repo == repo
@@ -626,6 +905,9 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
             and previous.endpoint == (host, port)
             and previous.api_network == shared
             and previous.key == key
+            and previous.offline == offline
+            and previous.draft_tokens == drafts
+            and previous.batch_tokens == batch
         ):
             raise Problem("Change a model setting before saving.")
         if (
@@ -635,7 +917,13 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
             raise Problem("The local image tag changed. Restore it or choose another image.")
         args = info["Config"]["Cmd"]
         original = server_command(
-            previous.repo, name, previous.budget, previous.context, previous.profile
+            previous.repo,
+            alias,
+            previous.budget,
+            previous.context,
+            previous.profile,
+            drafts=previous.draft_tokens,
+            batch=previous.batch_tokens,
         )
         if args[: len(original)] != original:
             raise Problem("The existing command differs from Switch’s settings. Check Docker.")
@@ -643,7 +931,12 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
             raise Problem("The container network changed. Check Docker before editing.")
         if previous.fixed_adapters and repo != previous.repo:
             raise Problem("Keep the original base model for its startup adapters.")
-        mounts, modules = adapters.preserve_startup(args[len(original) :], info.get("Mounts", []))
+        existing = info.get("Mounts", [])
+        if previous.profile in gb10.PROFILES:
+            if not gb10.recognized(info) or not gb10.verified_mounts(existing):
+                raise Problem("Verify the pinned GB10 image and mounts before editing.")
+            existing = []
+        mounts, modules = adapters.preserve_startup(args[len(original) :], existing)
     else:
         mounts, modules = adapters.startup(data.get("adapters", []), repo, name)
     args = [
@@ -657,10 +950,30 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
         "8g",
         "--publish",
         f"{host}:{port}:8000",
-        "--volume",
-        "model-webui-cache:/root/.cache/huggingface",
+        *(
+            gb10.docker_options(profile)
+            if optimized
+            else [
+                "--volume",
+                "model-webui-cache:/root/.cache/huggingface",
+                "--security-opt",
+                "no-new-privileges",
+                "--log-opt",
+                "max-size=20m",
+                "--log-opt",
+                "max-file=3",
+            ]
+        ),
+        *(["--env", "HF_HUB_OFFLINE=1"] if offline else []),
+        "--env",
+        "VLLM_NO_USAGE_STATS=1",
+        "--env",
+        "HF_HUB_DISABLE_TELEMETRY=1",
+        "--env",
+        "DO_NOT_TRACK=1",
         "--label",
         "model-webui.created=true",
+        *(["--label", "model-webui.profile=qwen35"] if profile == "qwen35" else []),
         *(
             [
                 "--label",
@@ -673,6 +986,16 @@ def create(data, *, registration=False, previous=None, lan_ip=None):
         ),
         *mounts,
         *(["--network", shared] if shared else []),
+        *(
+            [
+                "--network-alias",
+                variant_of,
+                "--label",
+                "model-webui.variant-of=" + variant_of,
+            ]
+            if variant_of
+            else []
+        ),
         *(["--env", "VLLM_API_KEY"] if key else []),
         image,
         *command,

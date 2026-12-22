@@ -4,6 +4,8 @@ Manage Docker-hosted vLLM models from a small web dashboard. Keep several models
 
 The dashboard runs on the Docker host. It uses the Python standard library and the Docker CLI, with no build step or external frontend assets.
 
+Use Switch to choose which models run and configure how they serve requests. Send chats and API requests to Open WebUI or directly to the selected vLLM server. Switch stays out of the inference path, so restarting the dashboard leaves running models online.
+
 ![A screenshot of vLLM Switch UI with 2 models loaded.](.img/screenshot-4-models.png)
 
 ## Quick start on the host
@@ -43,6 +45,10 @@ Edit `~/.config/model-webui/service.env` on the Docker host. Put only service se
 | `SWITCH_LAN` | Required. Use the host's LAN address **with its subnet prefix**, for example `192.168.1.50/24`. Only clients in that subnet and on loopback can connect. |
 | `PORT` | Dashboard port. Defaults to `3030`. |
 | `OPEN_WEBUI_CONTAINER` | Optional. Set the exact Docker container name to enable Open WebUI registration. |
+| `OPEN_WEBUI_PUBLIC_URL` | Optional. Default browser URL when a proxy handles HTTPS. The dashboard contacts the internal Docker endpoint for registration. |
+| `VLLM_SHARED_SERVICES` | Optional. Comma-separated companion container names shown in Settings. These entries expose status only. |
+| `VLLM_RESTORE_SELECTED` | Set to `1` to let Docker restore the last healthy model started in Switch. See [Memory and recovery](#memory-and-recovery). |
+| `VLLM_MAX_TOTAL_BUDGET` | Optional integer from 1 to 100. Caps the combined configured percentage for starts, switches and wakes on this host. |
 | `VLLM_CONTAINERS` | Optional. A comma-separated list of exact names restricts management to those containers, permits custom images and disables creation, replacement and deletion of standalone containers. |
 | `VLLM_ADAPTERS_DIR` | Optional. Absolute path to a trusted directory of local LoRA adapters on the Docker host. |
 | `VLLM_COMPOSE_FILE` | Optional. Absolute path to one trusted Compose file. Allows signed-in administrators to edit model limits, add startup LoRAs and delete eligible model services. |
@@ -133,11 +139,17 @@ If Pi already connects to Open WebUI, select the desired variant and **Weights**
 
 **Standard · Safetensors** keeps the standard vLLM arguments. Images appear newest first. Tag a known working engine build separately before updating a moving tag such as `nightly`. Switch uses the selected local image and never pulls one on its own.
 
+**Qwen3.5 4B · reasoning and tools** loads [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) with the `qwen3` reasoning parser and `qwen3_coder` tool parser. Its suggested limits are 15% memory and 131,072 tokens. Confirm they fit the intended host. Direct API clients receive reasoning in a separate field. Select Standard · Safetensors instead for the generic command.
+
 **Mistral · NemoChonk Nano (GB10)** fills in `mistralai/NemoChonk-Nano-95B-A7B-Preview`, a 65% memory budget and 262,144 tokens. Pasting that model ID also selects the profile. Choose a build with [Mistral 5 support](https://github.com/vllm-project/vllm/pull/75326). The profile uses Mistral's tokenizer, configuration, checkpoint loader, tool and reasoning parsers, and three speculative tokens per step following the [DGX Spark recipe](https://github.com/vllm-project/vllm/blob/main/recipes/models/mistralai/NemoChonk-Nano-95B-A7B-Preview.yaml).
 
 Start NemoChonk on its own first. The [checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/main) takes about 63 GB on disk. Switch allows two hours for startup with this profile and 15 minutes by default for other models. The `--startup-timeout` option overrides both in seconds.
 
+The optional [GB10 launch profiles](gb10-runtime/README.md) require a reviewed local image, a host pin and the exact cached checkpoint. Use **Add GB10 variant** on a private stock NemoChonk model to share its existing model ID, credential and endpoint. Both variants appear under **Variants**. Select one and confirm **Switch**. Keep the original as a fallback.
+
 ### Choose API access
+
+For a standalone server whose entire model and adapters are already cached, check **Use cached Hugging Face files only**. Switch sets `HF_HUB_OFFLINE=1`. A missing file will prevent startup. Uncheck the setting on the stopped model to allow downloads again. New Switch-created containers disable vLLM usage reporting and Hugging Face telemetry and limit Docker logs to three files of 20 MB each. Hub offline mode controls Hub access only.
 
 Use **Add model** or **⋯ → Edit model** for a stopped or failed Switch container. The preview updates as you change the access mode or host port. Open **⋯ → Model details** to copy the saved endpoint.
 
@@ -192,6 +204,14 @@ Switch leaves live loading off when creating containers. [vLLM warns about runti
 
 ### Memory and recovery
 
+If `VLLM_MAX_TOTAL_BUDGET` is set, Switch sums known GPU memory budgets after subtracting the models selected to stop. It excludes sleeping models. The limit applies to new starts and wakes, including those started by **Switch**. Unknown budgets and actual runtime overhead still require judgment. Leave space for desktop applications, other containers, the OS and model loading.
+
+With `VLLM_RESTORE_SELECTED=1`, Switch verifies the target again after startup and sets its [Docker restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/) to `unless-stopped`. It clears automatic restart policies on other discovered Switch models and eligible models in the trusted Compose file. Models started alongside it stay up for the current session. Stopping the selected model deliberately leaves it stopped. If metrics are unavailable, automatic replacement of a serving peer is blocked. Check the peer before using the explicit Stop action.
+
+Switch saves the new policy before clearing the previous selection. If a later update fails, Switch tries to restore the previous policies. The healthy model stays online and Switch still attempts the Open WebUI refresh. Check **Activity** and **Model details → Docker restart** before rebooting if Docker reports an error.
+
+Keep GPU services in an opt-in [Compose profile](https://docs.docker.com/compose/how-tos/profiles/) with `restart: "no"` and avoid making shared services depend on a model. Recreating a model outside Switch can replace its Docker policy. Use Switch to load it again. The **Settings** dialog shows companion service status.
+
 The memory bar shows dedicated VRAM on GPU 0 when available. Otherwise it shows Linux system memory. A second bar shows GPU utilization when `nvidia-smi` reports it. On both bars, filled segments turn amber starting at 80% and coral starting at 90%.
 
 On unified-memory systems, CPU and GPU workloads share the pool. Stopping a container can free more memory than moving weights to the CPU. Budgets estimate `--gpu-memory-utilization` against a single pool. Actual allocations vary.
@@ -219,6 +239,20 @@ If the Open WebUI container ID changes, reconnect with **Manage → Replace key*
 
 For manual setup, select **Open WebUI network**, supply your own vLLM key and add the **Open WebUI API** URL from **Model details** to Open WebUI with that key.
 
+### Publish reasoning presets
+
+On a serving base model choose **⋯ → Reasoning presets**. Review the provider, labels and default before publishing. Refresh existing Open WebUI tabs. This feature requires an authenticated Switch session, the administrator connection, and an Open WebUI build that interprets `params.model_controls`. It uses the same model endpoints as display-name synchronization.
+
+| Base model | Fast | Standard (default) | Deep |
+| --- | --- | --- | --- |
+| NemoChonk Nano 95B A7B Preview | low | high | max |
+| Inkling 2 Mini | low | high | max |
+| RadixArk Qwen4 35B A3B NVFP4 | low | high | xhigh |
+
+Qwen3.5 4B has two choices. **Fast** sets `chat_template_kwargs.enable_thinking` to false. **Think** sets it to true and is the default. The native parser separates thinking from the final answer. The published options only supply request parameters. They do not execute any tools.
+
+The menu needs no extra model server or weight copy. Longer generations still consume cache and time. Switching linked NemoChonk engines retains the menu. Switch verifies the active provider and base model ID, preserves other controls and grants, and rejects stale previews and conflicting manual settings. A custom menu or a manually fixed effort requires review in Open WebUI.
+
 ## Maintenance
 
 - **Service settings** — After editing `service.env`, run `systemctl --user restart model-webui.service`. If the unit file changed, run `systemctl --user daemon-reload` first. The service follows the lifetime of your systemd user manager.
@@ -234,11 +268,12 @@ Run the unit tests with Python and OpenSSL. They require no GPU or Docker daemon
 python3 -m unittest discover -s tests -v
 ```
 
-Optional browser tests use Python Playwright and Chromium. The login and family tests use a simulated inventory and need no Docker daemon. The login test uses Linux `certutil` (`libnss3-tools` on Ubuntu) to trust a temporary certificate in an isolated browser profile. The other tests use a local `node:22-bookworm-slim` image and disposable Docker containers without model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
+Optional browser tests use Python Playwright and Chromium. The login, family and profile tests use a simulated inventory and need no Docker daemon. The login and profile tests use Linux `certutil` (`libnss3-tools` on Ubuntu) to trust a temporary certificate in an isolated browser profile. The other tests use a local `node:22-bookworm-slim` image and disposable Docker containers without model weights. The Compose test exercises confirmation, recovery and stopped models in a temporary project. The registration test also needs a local Open WebUI image. Replace `open-webui` with your container name to test its image in isolation.
 
 ```sh
 python3 tests/login_smoke.py
 python3 tests/families_smoke.py
+python3 tests/profiles_smoke.py
 python3 tests/manage_smoke.py
 python3 tests/docker_smoke.py
 python3 tests/compose_smoke.py

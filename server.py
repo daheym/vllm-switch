@@ -16,6 +16,8 @@ from pathlib import Path
 
 import adapters
 import auth
+import gb10
+import presets
 import runtime
 from operations import Operations
 from registration import Registration
@@ -93,7 +95,12 @@ class Dashboard(BaseHTTPRequestHandler):
         try:
             if login:
                 cookie = self.headers.get("Cookie", "")
-                if not post and path in ("/style.css", "/mark.svg", "/inter.woff2", "/login.js"):
+                if not post and path in (
+                    "/style.css",
+                    "/mark.svg",
+                    "/inter.woff2",
+                    "/login.js",
+                ):
                     return self.send(200, STATIC / path[1:])
                 if not post and path == "/api/session":
                     return self.send(200, {"setup": login.setup, "signedIn": login.valid(cookie)})
@@ -114,8 +121,20 @@ class Dashboard(BaseHTTPRequestHandler):
                 if login and path == "/api/registration" and ops.registration:
                     ops.registration.configure(data)
                     return self.send(200, ops.registration.status())
+                if path == "/api/reasoning/preview" or (
+                    path == "/api/action" and data.get("action") == "reasoning"
+                ):
+                    if not login or not ops.registration:
+                        return self.send(403, {"error": "Connect Open WebUI and sign in first."})
+                    if path == "/api/reasoning/preview":
+                        for model in runtime.discover()[0]:
+                            if model.id == data.get("id"):
+                                return self.send(200, ops.registration.reasoning(model))
+                        raise Problem("Model changed. Refresh and retry.")
                 if path == "/api/adapters/inspect":
                     return self.send(200, adapters.resolve(data.get("source")).public())
+                if path == "/api/action" and data.get("action") == "variant" and not login:
+                    return self.send(403, {"error": "Creating a linked variant requires sign-in."})
                 if path in ("/api/adapters/preview", "/api/models/preview") or (
                     path == "/api/action"
                     and data.get("action") in ("save_lora", "edit_compose", "delete_compose")
@@ -137,18 +156,32 @@ class Dashboard(BaseHTTPRequestHandler):
                     {
                         "login": bool(login),
                         "compose_file": os.environ.get("VLLM_COMPOSE_FILE") if login else None,
+                        "reasoning_repos": list(presets.REPOS) if login else [],
+                        "profiles": gb10.PROFILES if gb10.pinned() else {},
                         **ops.state(),
                         **runtime.snapshot(ops.names),
                     },
                 )
             elif path == "/api/images":
+                images = runtime.images()
                 return self.send(
                     200,
-                    {"images": runtime.images(), "nemochonk": runtime.NEMOCHONK_REPO},
+                    {
+                        "images": images,
+                        "nemochonk": runtime.NEMOCHONK_REPO,
+                        "gb10": gb10.IMAGE if gb10.IMAGE in images else None,
+                    },
                 )
             elif path == "/api/adapters":
                 return self.send(200, {"adapters": adapters.catalog()})
-            elif path in ("/", "/style.css", "/app.js", "/icons.js", "/mark.svg", "/inter.woff2"):
+            elif path in (
+                "/",
+                "/style.css",
+                "/app.js",
+                "/icons.js",
+                "/mark.svg",
+                "/inter.woff2",
+            ):
                 return self.send(200, STATIC / ("index.html" if path == "/" else path[1:]))
             self.send(404, {"error": "Not found."})
         except (BrokenPipeError, ConnectionResetError):
@@ -211,7 +244,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "3030")))
     parser.add_argument(
-        "--lan", type=ipaddress.IPv4Interface, help="Private IPv4 address with subnet prefix"
+        "--lan",
+        type=ipaddress.IPv4Interface,
+        help="Private IPv4 address with subnet prefix",
     )
     parser.add_argument(
         "--reset-login",

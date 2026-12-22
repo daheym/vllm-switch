@@ -28,6 +28,7 @@ class RegistrationTests(unittest.TestCase):
             status="serving",
             title="New",
             managed=True,
+            unverified=False,
         )
         self.old = {
             URLS: ["http://other:8000/v1"],

@@ -1,0 +1,198 @@
+"""Offline browser test for linked GB10 variants and the preset editor."""
+
+import ipaddress
+import os
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from playwright.sync_api import expect, sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from test_gb10 import base
+
+import auth
+import gb10
+import presets
+from server import SecureServer
+
+
+def exercise(page, url, password, ops):
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(type(exc).__name__))
+    page.add_init_script("localStorage.setItem('switch.interval','0')")
+    page.goto(url)
+    page.locator("form [autocomplete=current-password]").fill(password)
+    page.locator("form").get_by_role("button").click()
+    expect(page.locator("article")).to_have_count(1)
+    page.locator("article .more").click()
+    page.locator("[data-click=reasoning]").click()
+    dialog = page.locator("dialog")
+    expect(dialog.locator("input[name=default]:checked")).to_have_value("standard")
+    expect(dialog.locator("code").last).to_have_text("max")
+    dialog.locator("input[name=label-deep]").fill("Fast")
+    dialog.get_by_role("button", name="Publish presets").click()
+    expect(dialog.locator("[role=alert]")).to_contain_text("three different")
+    dialog.locator("input[name=label-deep]").fill("Detailed")
+    dialog.locator("input[value=fast]").check()
+    with page.expect_response("**/api/action"):
+        dialog.get_by_role("button", name="Publish presets").click()
+    data = ops.submit.call_args.args[0]
+    assert data["action"] == "reasoning" and data["default"] == "fast"
+    assert data["labels"]["deep"] == "Detailed" and data["revision"] == "preview"
+    page.locator(".variants").click()
+    dialog.locator("[data-variant=id-nemo-gb10]").click()
+    expect(page.locator("article [data-click=start]")).to_have_count(0)
+    page.locator("article [data-click=switch]").click()
+    dialog.locator("input[name=release]").uncheck()
+    expect(dialog.locator("[type=submit]")).to_be_disabled()
+    dialog.get_by_role("button", name="Cancel").click()
+    page.locator("article .more").click()
+    page.locator("[data-click=edit]").click()
+    expect(dialog.locator("[name=profile]")).to_have_value("nemochonk-e32")
+    expect(dialog.locator("[name=port]")).to_have_attribute("readonly", "")
+    expect(dialog.locator("[name=access]")).to_have_count(0)
+    expect(dialog.locator("[name=draftTokens]")).to_have_value("3")
+    expect(dialog.locator("[name=batchTokens]")).to_have_value("8192")
+    expect(dialog.locator("[type=submit]")).to_be_disabled()
+    dialog.locator("[name=draftTokens]").select_option("2")
+    expect(dialog.locator("[type=submit]")).to_be_enabled()
+    dialog.locator("[name=batchTokens]").select_option("4096")
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+    dialog.locator("[name=profile]").select_option("nemochonk-b")
+    expect(dialog.locator("[name=image]")).to_have_value(gb10.IMAGE)
+    with page.expect_response("**/api/action"):
+        dialog.locator("[type=submit]").click()
+    data = ops.submit.call_args.args[0]
+    assert (
+        data["id"] == "id-nemo-gb10"
+        and data["action"] == "edit"
+        and data["profile"] == "nemochonk-b"
+    )
+    assert "apiKey" not in data and data["port"] == 8003
+    assert data["draftTokens"] == 2 and data["batchTokens"] == 4096 and data["offline"]
+    page.locator("#add").click()
+    dialog.locator("#add-adapter").click()
+    dialog.locator("[name=profile]").select_option("nemochonk-e")
+    assert not dialog.locator("[name=profile]").evaluate("el => el.checkValidity()")
+    dialog.locator("[aria-label='Remove adapter']").click()
+    assert dialog.locator("[name=profile]").evaluate("el => el.checkValidity()")
+    expect(dialog.locator("[name=image]")).to_have_value(gb10.IMAGE)
+    expect(dialog.locator("[name=repo]")).to_have_value(gb10.CHECKPOINT)
+    expect(dialog.locator("[name=context]")).to_have_value("262144")
+    expect(dialog.locator("#add-adapter")).to_be_hidden()
+    dialog.locator("[name=profile]").select_option("nemochonk")
+    expect(dialog.locator("[name=draftTokens]")).to_be_hidden()
+    expect(dialog.locator("[name=batchTokens]")).to_be_disabled()
+    expect(dialog.locator("[name=image]")).to_have_value("vllm/vllm-openai:local")
+    dialog.locator("[name=profile]").select_option("qwen35")
+    expect(dialog.locator("[name=repo]")).to_have_value("Qwen/Qwen3.5-4B")
+    expect(dialog.locator("[name=budget]")).to_have_value("15")
+    expect(dialog.locator("[name=context]")).to_have_value("131072")
+    expect(dialog.locator("[name=draftTokens]")).to_be_hidden()
+    assert not errors, errors
+
+
+def check_unverified(page, snapshot):
+    stock, alt = snapshot["models"]
+    models = [
+        {**stock, "status": "stopped"},
+        {**alt, "status": "running", "managed": False, "unverified": True, "has_key": False},
+    ]
+    with patch.dict(snapshot, models=models):
+        page.reload()
+        card = page.locator("article")
+        expect(card).to_contain_text("GB10 engine is read-only")
+        expect(card.locator("[data-click=stop]")).to_have_count(0)
+        card.locator(".more").click()
+        expect(
+            card.locator("[data-click=edit], [data-click=delete], [data-click=rename]")
+        ).to_have_count(0)
+        page.keyboard.press("Escape")
+        card.locator(".variants").click()
+        page.locator("[data-variant=id-nemo]").click()
+        expect(card.locator("[data-click=start], [data-click=switch]")).to_have_count(0)
+        expect(card).to_contain_text("Restore its approved image pin")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
+        root = Path(folder)
+        password = secrets.token_urlsafe(24)
+        auth.write_secret(root / "login.json", password, False)
+        login = auth.Login(root / "login.json")
+        cert, key = auth.create_certificate(root, "127.0.0.1")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        nss = ["certutil", "-d", f"sql:{root}/.pki/nssdb"]
+        (root / ".pki/nssdb").mkdir(parents=True)
+        subprocess.run([*nss, "-N", "--empty-password"], check=True)
+        subprocess.run([*nss, "-A", "-n", "Switch", "-t", "P,,", "-i", cert], check=True)
+        model = base()
+        model.status = "serving"
+        model.listed = True
+        model.weights = [model.alias]
+        model.requests = 0
+        model.internal_url = "http://nemo:8000/v1"
+        alt = base("nemo-gb10", "nemochonk-e32")
+        alt.variant_of = model.name
+        alt.image = gb10.IMAGE
+        alt.title = "NemoChonk · GB10 E32"
+        ops = Mock()
+        ops.state.return_value = {
+            "job": None,
+            "history": [],
+            "registration": {"connected": True, "target": "web"},
+            "lan_ip": "192.168.10.2",
+        }
+        ops.registration.reasoning.return_value = {
+            "installed": False,
+            "revision": "preview",
+            "otherControls": 0,
+            "menu": presets.build(model.repo, "standard", presets.DEFAULT_LABELS),
+        }
+        ops.submit.return_value = 1
+        snapshot = {
+            "models": [model.public(), alt.public()],
+            "network": "lab",
+            "webui": "https://192.168.10.2:3000",
+            "host": "test",
+            "gpu": {
+                "name": "GB10",
+                "total": 120,
+                "available": 42,
+                "kind": "Unified memory",
+                "util": 0,
+            },
+            "services": {"web": "healthy"},
+        }
+        with (
+            SecureServer(ipaddress.IPv4Interface("127.0.0.1/8"), 0, ctx, login, ops) as http,
+            patch("runtime.snapshot", return_value=snapshot),
+            patch("runtime.discover", return_value=([model, alt], "web", "lab")),
+            patch("runtime.images", return_value=[model.image, gb10.IMAGE]),
+            patch("gb10.pinned", return_value="test"),
+            patch("adapters.catalog", return_value=[]),
+            pw.chromium.launch(env={**os.environ, "HOME": folder}) as browser,
+        ):
+            threading.Thread(target=http.serve_forever, daemon=True).start()
+            try:
+                for width in (1360, 390):
+                    pg = browser.new_page(viewport={"width": width, "height": 850})
+                    pg.set_default_timeout(6000)
+                    exercise(pg, f"https://{http.canonical_host}/", password, ops)
+                    check_unverified(pg, snapshot)
+                    pg.close()
+                    print("Preset and variant browser checks passed at", width)
+            finally:
+                http.shutdown()
+
+
+if __name__ == "__main__":
+    main()
