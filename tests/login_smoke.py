@@ -57,12 +57,14 @@ def main():
         cert, key = auth.create_certificate(root, "127.0.0.1")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
-        # Trust only the test server in this browser's isolated NSS database.
+        # Trust only the public CA in this browser's isolated NSS database.
         db = root / ".pki/nssdb"
         db.mkdir(parents=True)
         nss = ["certutil", "-d", f"sql:{db}"]
         subprocess.run([*nss, "-N", "--empty-password"], check=True)
-        subprocess.run([*nss, "-A", "-n", "Switch", "-t", "P,,", "-i", cert], check=True)
+        subprocess.run(
+            [*nss, "-A", "-n", "Switch", "-t", "C,,", "-i", root / auth.CA_EXPORT], check=True
+        )
         ops = Mock()
         ops.state.return_value = {"history": [], "job": None}
         snapshot = {"host": "test", "models": [], "gpu": {"name": "test", "total": 0}}

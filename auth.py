@@ -2,16 +2,20 @@
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
+import ssl
 import subprocess
+import tempfile
 import threading
 import time
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
 CONFIG = Path.home() / ".config" / "model-webui"
+CA_EXPORT = "vllm-switch-ca.crt"
 COOKIE = "__Host-vllm-switch"
 LIFETIME = 12 * 60 * 60
 
@@ -38,26 +42,61 @@ def enroll(path):
 
 
 def create_certificate(directory, address):
+    """Keep installed credentials intact. New installations get a single-use local CA."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     cert, key = directory / "cert.pem", directory / "key.pem"
-    if not cert.exists() and not key.exists():
+    if cert.exists() or key.exists():
+        return cert, key
+    address = ipaddress.IPv4Address(address)
+    names = ["IP:127.0.0.1", "DNS:localhost"]
+    if str(address) != "127.0.0.1":
+        names.insert(0, f"IP:{address}")
+    request = [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-sha256",
+    ]
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        work = Path(tmp)
+        ca = work / "ca.pem"
+        # Only the public CA goes to disk. Pass the signing key through a pipe
+        # to OpenSSL once, so the server can never use its TLS key to issue certs.
+        signing_key = subprocess.check_output(
+            [
+                *request,
+                "-days",
+                "366",
+                "-subj",
+                f"/CN=vLLM Switch Local CA {secrets.token_hex(4)}",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+                "-",
+                "-out",
+                ca,
+            ]
+        )
         subprocess.run(
             [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:P-256",
-                "-nodes",
-                "-sha256",
+                *request,
+                "-CA",
+                ca,
+                "-CAkey",
+                "/dev/stdin",
                 "-days",
                 "365",
                 "-subj",
                 "/CN=vLLM Switch",
                 "-addext",
-                f"subjectAltName=IP:{address},IP:127.0.0.1,DNS:localhost",
+                "subjectAltName=" + ",".join(names),
                 "-addext",
                 "basicConstraints=critical,CA:FALSE",
                 "-addext",
@@ -65,13 +104,22 @@ def create_certificate(directory, address):
                 "-addext",
                 "extendedKeyUsage=serverAuth",
                 "-keyout",
-                str(key),
+                work / key.name,
                 "-out",
-                str(cert),
+                work / cert.name,
             ],
+            input=signing_key,
             check=True,
         )
-        key.chmod(0o600)
+        del signing_key
+        # Keep cert.pem usable as a trust bundle for existing host health checks.
+        with (work / cert.name).open("ab") as chain:
+            chain.write(ca.read_bytes())
+        (work / CA_EXPORT).write_bytes(ssl.PEM_cert_to_DER_cert(ca.read_text()))
+        (work / key.name).chmod(0o600)
+        (work / CA_EXPORT).replace(directory / CA_EXPORT)
+        (work / key.name).replace(key)
+        (work / cert.name).replace(cert)
     return cert, key
 
 

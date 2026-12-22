@@ -22,7 +22,7 @@ Open [http://127.0.0.1:3030](http://127.0.0.1:3030) on the host. This mode binds
 
 ## Use the dashboard from another computer
 
-The supplied systemd user service uses HTTPS, a shared administrator login and a private IPv4 subnet. It requires OpenSSL. Keep the dashboard on a trusted LAN. Anyone with the login can control model containers. Treat [Docker access](https://docs.docker.com/engine/security/) as privileged.
+The supplied systemd user service uses HTTPS, a shared administrator login and a private IPv4 subnet. Generating certificates requires [OpenSSL 3.0 or later](https://docs.openssl.org/3.0/man1/openssl-req/). Keep the dashboard on a trusted LAN. Anyone with the login can control model containers. Treat [Docker access](https://docs.docker.com/engine/security/) as privileged.
 
 **Already running the LAN service?** If your browser shows a certificate warning or won't save your password, [start at step 3](#3-trust-the-dashboard-certificate-and-sign-in). You can keep your current password and leave the service running.
 
@@ -65,15 +65,16 @@ systemctl --user status model-webui.service
 
 ### 3. Trust the dashboard certificate and sign in
 
-On first start, Switch generates a self-signed HTTPS certificate for the LAN IP, `127.0.0.1` and `localhost`. Complete these steps once per browser profile. Copy only the public certificate. **Keep the private key (`key.pem`) on the host.**
+On first start, Switch creates a local certificate authority (CA) and signs a separate HTTPS certificate for the LAN IP, `127.0.0.1` and `localhost`. The CA signing key is discarded. Install only the public **`vllm-switch-ca.crt`** on each client device. **Keep the server's private key (`key.pem`) on the host.**
+
+Existing certificates stay in place during upgrades. If your installation has only the old self-signed server certificate, follow [Certificate renewal](#maintenance) first. The old `vllm-switch.crt` is a server certificate and Android may ask for a private key if you try to install it.
 
 #### Export the certificate on the Docker host
 
-Run these commands and keep the 64-character SHA-256 fingerprint for the next step.
+Switch exports the public CA automatically. Run this command on the host and keep the 64-character SHA-256 fingerprint for the next step. Installing a CA changes which issuers the device trusts, so verify the file before importing it.
 
 ```sh
-openssl x509 -in ~/.config/model-webui/cert.pem -outform DER -out ~/.config/model-webui/vllm-switch.crt
-sha256sum ~/.config/model-webui/vllm-switch.crt
+sha256sum ~/.config/model-webui/vllm-switch-ca.crt
 ```
 
 #### Copy and verify the certificate on your computer
@@ -81,14 +82,14 @@ sha256sum ~/.config/model-webui/vllm-switch.crt
 On Windows, open PowerShell. Replace `user@192.168.1.50` with your SSH username and the Docker host's LAN IP. When prompted, paste just the fingerprint from the host.
 
 ```powershell
-$cert = "$HOME\Downloads\vllm-switch.crt"
-scp user@192.168.1.50:.config/model-webui/vllm-switch.crt $cert
+$cert = "$HOME\Downloads\vllm-switch-ca.crt"
+scp user@192.168.1.50:.config/model-webui/vllm-switch-ca.crt $cert
 if ($LASTEXITCODE -ne 0) { throw "Certificate copy failed" }
 $actual = (Get-FileHash -LiteralPath $cert -Algorithm SHA256).Hash
 $actual -eq (Read-Host "SHA-256 fingerprint from the Docker host").Trim()
 ```
 
-Continue only if the copy succeeded and PowerShell printed `True`. On Linux, copy the file with `scp user@192.168.1.50:.config/model-webui/vllm-switch.crt .` and check that `sha256sum vllm-switch.crt` matches the host fingerprint.
+Continue only if the copy succeeded and PowerShell printed `True`. On Linux, copy the file with `scp user@192.168.1.50:.config/model-webui/vllm-switch-ca.crt .` and check that `sha256sum vllm-switch-ca.crt` matches the host fingerprint.
 
 #### Import the verified certificate in your browser
 
@@ -97,11 +98,13 @@ Continue only if the copy succeeded and PowerShell printed `True`. On Linux, cop
 | Chrome | `chrome://certificate-manager/localcerts/usercerts` |
 | Edge | `edge://certificate-manager/localcerts/usercerts` |
 
-Under **Trusted Certificates**, select **Import** and choose the verified `vllm-switch.crt` file. Other browsers may use their own certificate manager or the operating system's trust store.
+Under **Trusted Certificates**, select **Import** and choose the verified `vllm-switch-ca.crt` file. [Chrome on Windows](https://chromium.googlesource.com/chromium/src/+/main/net/data/ssl/chrome_root_store/faq.md) also recognizes the Windows **Current User → Trusted Root Certification Authorities** store.
+
+On **Android**, copy the verified file to the phone over USB. Open Settings and search for **Install a certificate**. On a Pixel, look under **Security & privacy → More security settings → Encryption & credentials**. Select **CA certificate**, confirm the screen lock and choose `vllm-switch-ca.crt`. Menu names vary by manufacturer. If asked for a private key, cancel and check both the file and the certificate category. The VPN and app certificate option is for client identities.
 
 Open `https://<host-ip>:<port>`, for example `https://192.168.1.50:3030`. If a warning remains, stop and check the IP, expiration date and fingerprint before entering credentials. Once the page opens without a warning, bookmark that HTTPS address and use it each time you sign in.
 
-For a new installation, enter the setup code and choose a separate password of at least 12 characters. Existing users can sign in with their current password. Your password manager may show `admin` as the username for this shared account. To check autofill after saving, choose **Settings → Sign out** and sign in again. Sessions expire after 12 hours or a service restart.
+For a new installation, enter the setup code and choose a separate password of at least 12 characters. Existing users can sign in with their current password. If Chrome skips the save prompt, [add a password in Google Password Manager](https://support.google.com/chrome/answer/95606) with the full HTTPS dashboard URL including its port, username `admin`, and your dashboard password. To check autofill after saving, choose **Settings → Sign out** and sign in again. Sessions expire after 12 hours or a service restart.
 
 ## Manage models
 
@@ -257,12 +260,12 @@ The menu needs no extra model server or weight copy. Longer generations still co
 
 - **Service settings** — After editing `service.env`, run `systemctl --user restart model-webui.service`. If the unit file changed, run `systemctl --user daemon-reload` first. The service follows the lifetime of your systemd user manager.
 - **Login recovery** — Stop the service, run `python3 server.py --reset-login` from the checkout, then start the service and use the new code.
-- **Certificate renewal** — The certificate lasts one year. To renew it or change the LAN IP, stop the service, move both `cert.pem` and `key.pem` to a private backup, update the settings and restart. Remove the old certificate from each browser, then [export, verify and import the replacement](#3-trust-the-dashboard-certificate-and-sign-in).
+- **Certificate renewal** — The server certificate lasts one year. To renew it, migrate from a self-signed server certificate or change the LAN IP, stop the service. Move `cert.pem`, `key.pem` and any previous `vllm-switch-ca.crt` or `vllm-switch.crt` from `~/.config/model-webui/` into a private backup. Update the LAN settings if needed and restart the service. Reload any proxy sharing the certificate. [Verify and install the new CA](#3-trust-the-dashboard-certificate-and-sign-in) on each device, then remove the previous trust entry. Keep `login.json` in place to preserve the login.
 - **Private files** — Keep `~/.config/model-webui/` private. It contains the service settings, certificate, private key, salted login hash and, if connected, the Open WebUI administrator key in `registration.json`. The dashboard keeps up to 100 operations in `.data/history.json` inside the checkout.
 
 ## Tests
 
-Run the unit tests with Python and OpenSSL. They require no GPU or Docker daemon.
+Run the unit tests with Python and OpenSSL 3.0 or later. They require no GPU or Docker daemon.
 
 ```sh
 python3 -m unittest discover -s tests -v

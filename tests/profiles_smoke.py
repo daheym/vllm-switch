@@ -133,7 +133,9 @@ def main():
         nss = ["certutil", "-d", f"sql:{root}/.pki/nssdb"]
         (root / ".pki/nssdb").mkdir(parents=True)
         subprocess.run([*nss, "-N", "--empty-password"], check=True)
-        subprocess.run([*nss, "-A", "-n", "Switch", "-t", "P,,", "-i", cert], check=True)
+        subprocess.run(
+            [*nss, "-A", "-n", "Switch", "-t", "C,,", "-i", root / auth.CA_EXPORT], check=True
+        )
         model = base()
         model.status = "serving"
         model.listed = True

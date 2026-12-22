@@ -4,6 +4,7 @@ import ipaddress
 import json
 import secrets
 import ssl
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -24,7 +25,48 @@ class LoginTests(unittest.TestCase):
         cert, key = auth.create_certificate(cls.folder, "127.0.0.1")
         cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         cls.context.load_cert_chain(cert, key)
-        cls.client_context = ssl.create_default_context(cafile=str(cert))
+        cls.client_context = ssl.create_default_context(
+            cadata=(cls.folder / auth.CA_EXPORT).read_bytes()
+        )
+
+    def test_public_ca_and_separate_server_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert, key = auth.create_certificate(root, "192.168.1.50")
+            ca = root / auth.CA_EXPORT
+            files = {path.name: path.read_bytes() for path in root.iterdir()}
+            self.assertEqual(set(files), {cert.name, key.name, ca.name})
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            ca_pem = ssl.DER_cert_to_PEM_cert(ca.read_bytes())
+            self.assertTrue(cert.read_text().endswith(ca_pem))
+            self.assertNotIn("PRIVATE KEY", cert.read_text())
+            self.assertEqual(
+                ssl.create_default_context(cadata=ca.read_bytes()).cert_store_stats()["x509_ca"], 1
+            )
+            for flag, name in (
+                ("-verify_ip", "192.168.1.50"),
+                ("-verify_ip", "127.0.0.1"),
+                ("-verify_hostname", "localhost"),
+            ):
+                subprocess.run(
+                    [
+                        "openssl",
+                        "verify",
+                        "-x509_strict",
+                        "-purpose",
+                        "sslserver",
+                        "-CAfile",
+                        "/dev/stdin",
+                        flag,
+                        name,
+                        cert,
+                    ],
+                    input=ca_pem.encode(),
+                    capture_output=True,
+                    check=True,
+                )
+            auth.create_certificate(root, "192.168.1.50")
+            self.assertEqual(files, {path.name: path.read_bytes() for path in root.iterdir()})
 
     def setUp(self):
         self.path = self.folder / "login.json"
