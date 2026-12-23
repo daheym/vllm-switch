@@ -4,6 +4,7 @@ import ipaddress
 import json
 import secrets
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -100,9 +101,40 @@ class LoginTests(unittest.TestCase):
         client.close()
         return result.status, result.getheader("Set-Cookie"), text
 
+    def test_install_assets_without_session(self):
+        def asset(path, mime):
+            client = HTTPSConnection(
+                *self.http.server_address, timeout=5, context=self.client_context
+            )
+            client.request("GET", path)
+            result = client.getresponse()
+            body = result.read()
+            client.close()
+            self.assertEqual(result.status, 200, path)
+            self.assertEqual(result.getheader("Content-Type"), mime)
+            return body
+
+        page = asset("/", "text/html")
+        self.assertIn(b'rel="manifest" href="/manifest.webmanifest"', page)
+        self.assertIn(b'href="/apple-touch-icon.png"', page)
+        manifest = json.loads(asset("/manifest.webmanifest", "application/manifest+json"))
+        self.assertEqual(manifest["name"], "vLLM Switch")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["start_url"], "/")
+        icons = manifest["icons"]
+        sizes = {icon["sizes"] for icon in icons if icon.get("purpose", "any") == "any"}
+        self.assertTrue({"192x192", "512x512"} <= sizes)
+        for icon in [*icons, {"src": "/apple-touch-icon.png", "sizes": "180x180"}]:
+            png = asset(icon["src"], "image/png")
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            width, height = struct.unpack(">II", png[16:24])
+            self.assertEqual(f"{width}x{height}", icon["sizes"])
+        self.assertEqual(self.api("/manifest.webmanifest", Host="other.invalid")[0], 403)
+        self.assertEqual(self.api("/manifest.webmanifest", {})[0], 401)
+
     def test_require_login(self):
         self.assertIn(b"login.js", self.api("/")[2])
-        for route in ("/app.js", "/api/state", "/api/images", "/api/adapters"):
+        for route in ("/app.js", "/icons.js", "/api/state", "/api/images", "/api/adapters"):
             self.assertEqual(self.api(route)[0], 401)
         for route in (
             "/api/action",

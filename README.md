@@ -106,6 +106,15 @@ Open `https://<host-ip>:<port>`, for example `https://192.168.1.50:3030`. If a w
 
 For a new installation, enter the setup code and choose a separate password of at least 12 characters. Existing users can sign in with their current password. If Chrome skips the save prompt, [add a password in Google Password Manager](https://support.google.com/chrome/answer/95606) with the full HTTPS dashboard URL including its port, username `admin`, and your dashboard password. To check autofill after saving, choose **Settings → Sign out** and sign in again. Sessions expire after 12 hours or a service restart.
 
+## Install vLLM Switch from your browser
+
+Open the dashboard on the device where you want the app. Use the [trusted HTTPS address](#3-trust-the-dashboard-certificate-and-sign-in) on the LAN or [the local address](http://127.0.0.1:3030) on the host in loopback mode.
+
+- **Chrome or Edge** — Select the install icon in the address bar or use the browser menu. When the browser offers installation, you can also choose **Settings → Install** in Switch. [Chrome may wait for some interaction](https://web.dev/articles/install-criteria) before showing the option.
+- **iPhone or iPad** — In Safari, choose **Share → Add to Home Screen**, enable **Open as Web App** if shown, then tap **Add**. See [Apple’s instructions](https://support.apple.com/guide/iphone/turn-a-website-into-an-app-iph42ab2f3a7/ios).
+
+The wave icon opens Switch in its own window. The dashboard service must be reachable, and the same sign-in rules apply. Installation leaves Docker and your models on the host.
+
 ## Manage models
 
 | Control | Effect |

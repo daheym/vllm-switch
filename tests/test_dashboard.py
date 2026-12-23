@@ -241,6 +241,8 @@ class HttpTests(unittest.TestCase):
 
             try:
                 local = {"X-Model-UI": "1"}
+                self.assertEqual(get("/manifest.webmanifest", {}), 200)
+                self.assertEqual(get("/icon-512.png", {}), 200)
                 self.assertEqual(get("/api/state", local), 200)
                 self.assertEqual(get("/api/state", {}), 403)
                 self.assertEqual(get("/api/state", {**local, "Host": "example.org"}), 403)

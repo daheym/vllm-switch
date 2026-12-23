@@ -325,6 +325,8 @@ form:not(:has(.adapter-editor)) .adapter-note { display: none }
 .integration { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 2px 0 18px; border-bottom: 1px solid var(--edge) }
 .integration .hint { margin-top: 2px; overflow-wrap: anywhere }
 .integration button { font-size: 13px; padding: 0 12px; min-height: 34px }
+#install-app { margin-top: 20px; padding: 18px 0 0; border-top: 1px solid var(--edge); border-bottom: 0 }
+#install-app div { flex: 1 }
 .menu:has([data-click=register]) { width: 224px }
 dialog #link-error { color: var(--danger) }
 

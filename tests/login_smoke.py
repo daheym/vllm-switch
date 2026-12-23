@@ -34,7 +34,25 @@ def exercise(page, url, code):
     new.last.fill(password)
     form.get_by_role("button").click()
     expect(page.locator("footer")).to_be_visible()
+    expect(page.locator("link[rel=manifest]")).to_have_attribute("href", "/manifest.webmanifest")
     page.get_by_role("button", name="Settings").click()
+    # Headless browsers don't offer a native install dialog. Simulate an offer
+    # arriving while Settings is open and verify it can be used only once.
+    install = page.get_by_role("button", name="Install vLLM Switch")
+    offer = """() => {
+        const event = new Event('beforeinstallprompt', {cancelable: true});
+        event.prompt = () => { window.prompted = true; };
+        window.dispatchEvent(event);
+        return event.defaultPrevented;
+    }"""
+    assert page.evaluate(offer)
+    install.click()
+    assert page.evaluate("window.prompted")
+    expect(install).to_be_hidden()
+    assert page.evaluate(offer)
+    expect(install).to_be_visible()
+    page.evaluate("window.dispatchEvent(new Event('appinstalled'))")
+    expect(install).to_be_hidden()
     page.get_by_role("button", name="Sign out").click()
 
     current = form.locator("[autocomplete=current-password]")

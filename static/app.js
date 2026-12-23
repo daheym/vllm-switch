@@ -700,8 +700,24 @@ function activity() {
       ${icon(entry.ok ? 'check':'info')}<div>${esc(entry.message)}<time>${date(entry.time)}</time></div></li>`).join('')
       || '<p>Container actions you take in vLLM Switch will appear here.</p>'}</ul>`);
 }
+
+// The browser may offer installation after Settings is already open.
+let installEvent;
+function setInstallEvent(event) {
+  installEvent = event;
+  const row = $('#install-app');
+  if (row) row.hidden = !event;
+}
+window.addEventListener('beforeinstallprompt', event => {
+  if (!matchMedia('(display-mode: browser)').matches) return;
+  event.preventDefault();
+  setInstallEvent(event);
+});
+window.addEventListener('appinstalled', () => setInstallEvent(null));
+
 function settings() {
   const link = state?.registration;
+  const showShareHint = navigator.standalone === false;
   popup('Settings', `${link ? `<div class="integration">
     <div><strong>Open WebUI registration</strong>
       <span class="hint">${link.connected ? 'Connected to ' + esc(link.target) : 'Automatically add new models'}</span>
@@ -723,6 +739,14 @@ function settings() {
       ${[5, 10, 30, 0].map(n => `<option value="${n}" ${n === Number(storage.read('interval') ?? 5) ? 'selected':''}>${n ? 'Every '+n+' seconds' : 'Manually'}</option>`).join('')}
     </select></label>
     <p class="hint">These preferences and your weight selection are saved in this browser.</p>${actions('Save changes')}
+    <div id="install-app" class="integration" ${installEvent || showShareHint ? '' : 'hidden'}>
+      <img src="/icon-192.png" width="40" height="40" alt="">
+      <div><strong>vLLM Switch</strong>
+        <span class="hint">${showShareHint
+          ? 'In Safari, tap Share → Add to Home Screen.' : 'Open in its own window.'}</span>
+      </div>
+      ${showShareHint ? '' : '<button type="button" class="subtle" data-click="install" aria-label="Install vLLM Switch">Install</button>'}
+    </div>
     ${state?.login ? '<div class="sign-out"><button type="button" data-click="logout">Sign out</button></div>' : ''}`, form => {
     const url = form.get('url').trim();
     if (url && (!/^https?:\/\//i.test(url) || new URL(url).username || new URL(url).password)) {
@@ -1393,6 +1417,12 @@ document.addEventListener('click', async e => {
       case 'refresh': await refresh(true); break;
       case 'activity': activity(); break;
       case 'settings': settings(); break;
+      case 'install': {
+        const event = installEvent;
+        setInstallEvent(null);
+        await event.prompt();
+        break;
+      }
       case 'connect': connect(); break;
       case 'disconnect': await configureLink({disconnect:true}); break;
       case 'register':

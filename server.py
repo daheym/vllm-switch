@@ -27,6 +27,18 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+# Browsers can fetch install metadata and icons without a session cookie.
+PUBLIC_ASSETS = {
+    "/style.css",
+    "/mark.svg",
+    "/inter.woff2",
+    "/manifest.webmanifest",
+    "/icon-192.png",
+    "/icon-512.png",
+    "/icon-maskable.png",
+    "/apple-touch-icon.png",
+}
 
 
 class Dashboard(BaseHTTPRequestHandler):
@@ -93,14 +105,11 @@ class Dashboard(BaseHTTPRequestHandler):
             return self.send(403, {"error": "Invalid dashboard origin or request."})
         ops = self.server.ops
         try:
+            if not post and path in PUBLIC_ASSETS:
+                return self.send(200, STATIC / path[1:])
             if login:
                 cookie = self.headers.get("Cookie", "")
-                if not post and path in (
-                    "/style.css",
-                    "/mark.svg",
-                    "/inter.woff2",
-                    "/login.js",
-                ):
+                if not post and path == "/login.js":
                     return self.send(200, STATIC / path[1:])
                 if not post and path == "/api/session":
                     return self.send(200, {"setup": login.setup, "signedIn": login.valid(cookie)})
@@ -180,14 +189,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 )
             elif path == "/api/adapters":
                 return self.send(200, {"adapters": adapters.catalog()})
-            elif path in (
-                "/",
-                "/style.css",
-                "/app.js",
-                "/icons.js",
-                "/mark.svg",
-                "/inter.woff2",
-            ):
+            elif path in ("/", "/app.js", "/icons.js"):
                 return self.send(200, STATIC / ("index.html" if path == "/" else path[1:]))
             self.send(404, {"error": "Not found."})
         except (BrokenPipeError, ConnectionResetError):
