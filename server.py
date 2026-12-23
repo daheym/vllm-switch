@@ -135,6 +135,8 @@ class Dashboard(BaseHTTPRequestHandler):
                     return self.send(200, adapters.resolve(data.get("source")).public())
                 if path == "/api/action" and data.get("action") == "variant" and not login:
                     return self.send(403, {"error": "Creating a linked variant requires sign-in."})
+                if path == "/api/models/preview" and data.get("action") == "delete":
+                    return self.send(200, ops.model_preview(data))
                 if path in ("/api/adapters/preview", "/api/models/preview") or (
                     path == "/api/action"
                     and data.get("action") in ("save_lora", "edit_compose", "delete_compose")
@@ -158,6 +160,7 @@ class Dashboard(BaseHTTPRequestHandler):
                         "compose_file": os.environ.get("VLLM_COMPOSE_FILE") if login else None,
                         "reasoning_repos": list(presets.REPOS) if login else [],
                         "profiles": gb10.PROFILES if gb10.pinned() else {},
+                        "tuned_profiles": gb10.TUNED if gb10.pinned(gb10.TUNED_IMAGE) else {},
                         **ops.state(),
                         **runtime.snapshot(ops.names),
                     },

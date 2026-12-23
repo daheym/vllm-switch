@@ -160,10 +160,20 @@ function statusBadge(m) {
 }
 
 function linked(m, p) {
-  return m.variant_of === p.name || p.variant_of === m.name;
+  return m.id !== p.id && (m.variant_of || m.name) === (p.variant_of || p.name);
 }
 
-const unverifiedPeer = m => state.models.find(p => p.unverified && linked(m, p));
+function availableVariants(m) {
+  const existing = state.models.filter(p => p.variant_of === m.name);
+  const choices = existing.some(p => !p.fixed_profile) ? {} : {...state.profiles};
+  for (const [profile, title] of Object.entries(state.tuned_profiles || {})) {
+    if (!existing.some(p => p.profile === profile)) choices[profile] = title;
+  }
+  return choices;
+}
+
+const unverifiedPeer = m => state.models.find(p => p.unverified && linked(m, p) && !isStopped(p)) ||
+  state.models.find(p => p.unverified && linked(m, p));
 
 function card(m, group, art) {
   const title = esc(m.title);
@@ -301,7 +311,7 @@ async function refresh(manual = false) {
     const result = state.history.find(x => x.id === watching);
     if (deleting) {
       const finished = state.history.find(x => x.id === deleting.job);
-      if (finished?.ok) {
+      if (finished && !state.models.some(m => m.name === deleting.name)) {
         storage.remove('family.' + deleting.name);
         storage.remove('weight.' + deleting.name);
         for (const [family, name] of selectedVariants) {
@@ -620,9 +630,9 @@ function showDetails(m) {
   const pi = piModelJSON(m);
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
-    ...(m.profile?.startsWith('nemochonk') ? [['Launch profile', state.profiles?.[m.profile] || (m.unverified ? m.profile : 'Mistral · NemoChonk Nano')]] : []),
+    ...(m.profile?.startsWith('nemochonk') ? [['Launch profile', state.profiles?.[m.profile] || state.tuned_profiles?.[m.profile] || (m.unverified ? m.profile : 'Mistral · NemoChonk Nano')]] : []),
     ...(m.profile === 'qwen35' ? [['Launch profile', 'Qwen3.5 · native reasoning and tools']] : []),
-    ...(m.draft_tokens ? [['MTP draft tokens', m.draft_tokens], ['Batch token limit', m.batch_tokens.toLocaleString()]] : []),
+    ...(m.draft_tokens ? [['MTP draft tokens', m.fixed_profile ? '2 for 1–4 chats, 1 for 5–10' : m.draft_tokens], ['Batch token limit', m.batch_tokens.toLocaleString()]] : []),
     ['Docker restart', m.restart_policy || 'no'],
     ['Hugging Face', m.offline ? 'Cached files only' : 'Downloads allowed'],
     ...(m.variant_of ? [['Shares endpoint with', m.variant_of]] : []),
@@ -657,12 +667,12 @@ function toggleMenu(button, m) {
   const disabled = !isStopped(m) || unverifiedPeer(m) || state.job || pending || offline ? 'disabled' : '';
   menu.innerHTML = `<button data-click="details">${icon('info',17)}Model details</button>
     ${m.default_title && !m.unverified ? `<button data-click="rename" ${state.job || pending || offline ? 'disabled' : ''}>${icon('edit',17)}Rename model</button>` : ''}
-    ${canManage(m) ? `<button data-click="edit" ${disabled}>${icon('edit',17)}Edit model</button>` : ''}
+    ${canManage(m) && !m.fixed_profile ? `<button data-click="edit" ${disabled}>${icon('edit',17)}Edit model</button>` : ''}
     <button data-click="family">${icon('layers',17)}Model family</button>
     ${canSaveAdapter(m) ? `<button data-click="add-lora" ${state.job?'disabled':''}>${icon('plus',17)}Add LoRA adapter</button>` : ''}
     ${isServing(m) && webui() ? `<a href="${esc(chatURL(weight(m)))}" target="_blank" rel="noopener noreferrer">${icon('chat',17)}Open chat ${icon('external',14)}</a>` : ''}
     ${state.login && !state.restricted && m.profile === 'nemochonk' && m.managed && m.access === 'webui' && m.has_key && !m.lora_rank &&
-      Object.keys(state.profiles || {}).length && !state.models.some(p => p.variant_of === m.name) ?
+      Object.keys(availableVariants(m)).length && !unverifiedPeer(m) ?
       `<button data-click="variant" ${state.job || pending || offline ? 'disabled':''}>${icon('plus',17)}Add GB10 variant</button>` : ''}
     ${isServing(m) && m.internal_url && m.listed && m.has_key && state.registration?.connected &&
       state.reasoning_repos?.includes(m.repo.toLowerCase()) ?
@@ -1214,16 +1224,31 @@ async function editModel(m) {
 
 async function deleteModel(m) {
   const data = {action:m.compose_service ? 'delete_compose' : 'delete', id:m.id};
-  if (m.compose_service) {
-    popup('Delete model', '<p>Checking Compose dependencies…</p>');
-    const loading = modal.querySelector('form');
-    data.confirmation = await request('models/preview', data);
-    if (!modal.open || !modal.contains(loading)) return;
-  }
-  popup('Delete model?', `<p>Remove <strong>${esc(m.repo)}</strong> from Switch and delete its stopped container.</p>
-    ${m.compose_service ? `<p class="warning">This also removes service <strong>${esc(m.compose_service)}</strong> from your Compose file. Switch saves a backup first.</p>` : ''}
-    <p>Cached weights, mounted files and Docker images stay on disk. Any Open WebUI connection stays configured.</p>
-    <p class="warning">Files stored only inside the container will be lost.</p>
+  popup('Delete model', '<p>Checking cached weights and other models that use them…</p>');
+  const loading = modal.querySelector('form');
+  data.confirmation = await request('models/preview', data);
+  if (!modal.open || !modal.contains(loading)) return;
+  const {cache, repo, name} = data.confirmation;
+  if (name !== m.name || repo !== m.repo) throw new Error('Model changed. Refresh and retry.');
+  const estimate = cache.bytes < 1024 ** 3
+    ? Math.ceil(cache.bytes / 1024 ** 2) + ' MiB' : size(cache.bytes / 1024 ** 3);
+  const contents = cache.revisions === 0 ? 'the unfinished download' :
+    cache.revisions === 1 ? 'the cached weights' : `all ${esc(cache.revisions)} cached revisions`;
+  const kept = {
+    shared:'Another container or service uses these weights. Switch will keep them.',
+    variant:'Switch will keep the base model and its shared weights.',
+    absent:'No cached weights were found for this model.',
+    unsupported:'Switch cannot safely clean up this storage. Any mounted weights will stay on disk.'
+  };
+  popup('Delete model?', `<p><strong>${esc(m.repo)}</strong></p>
+    <div class="delete-warning">
+      ${cache.state === 'remove' ? `<p class="delete-size">Estimated space freed <strong>${esc(estimate)}</strong></p>` : ''}
+      <p><strong>This cannot be undone.</strong> Switch will delete the container${cache.state === 'remove' ? ', its local files and ' + contents : ' and files stored only inside it'}.</p>
+      ${m.compose_service ? `<p>Switch will back up the Compose file and remove service <strong>${esc(m.compose_service)}</strong>.</p>` : ''}
+      ${cache.state === 'remove' ? '<p>Archive the model first if you need a copy.</p>' : ''}
+    </div>
+    ${cache.state !== 'remove' ? `<p class="warning">${esc(kept[cache.state])}</p>` : ''}
+    <p>Shared files, local adapters, Docker images and Open WebUI connections stay in place.</p>
     <label class="field">Type <strong>${esc(m.name)}</strong> to confirm
       <input name="confirmName" required autocomplete="off" autocapitalize="off" spellcheck="false">
     </label>
@@ -1293,8 +1318,9 @@ document.addEventListener('click', async e => {
       case 'variants': variants(m); break;
       case 'family': editFamily(m); break;
       case 'variant':
-        popup('Add GB10 variant', `<p>Create a stopped engine for <strong>${esc(m.title)}</strong>. It shares the original model ID, cached checkpoint, private API port and Open WebUI key. Switch between the two engines to use one at a time.</p>
-          <label class="field">Launch profile<select name="profile">${Object.entries(state.profiles).map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('')}</select></label>
+        popup('Add GB10 variant', `<p>Create a stopped engine for <strong>${esc(m.title)}</strong>. All variants share the model ID, cached checkpoint, private API port and Open WebUI key. Only one can run at a time.</p>
+          <label class="field">Launch profile<select name="profile">${Object.entries(availableVariants(m)).map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('')}</select></label>
+          ${Object.keys(state.tuned_profiles || {}).length ? '<p class="hint">Fast and BF16 head use fixed settings with a 75% memory budget, 304,640 tokens and up to ten chats.</p>' : ''}
           ${actions('Add variant')}`, fields => submit({action:'variant',id:m.id,profile:fields.get('profile')}));
         break;
       case 'reasoning': await reasoningPresets(m); break;

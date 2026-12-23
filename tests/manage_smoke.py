@@ -12,6 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import model_cache
 import runtime
 from server import Dashboard, Operations, ThreadingHTTPServer
 
@@ -57,8 +58,14 @@ def exercise(page, base, name, history):
         0.15,
     )
     assert after["Mounts"] == before["Mounts"]
-    menu.click()
-    page.locator("[data-click=delete]").click()
+    preview = {"state": "remove", "bytes": 8 * 1024**3, "revisions": 2}
+    with patch.object(model_cache.Cleanup, "plan", return_value=preview):
+        menu.click()
+        page.locator("[data-click=delete]").click()
+        expect(dialog.locator(".delete-warning")).to_contain_text("This cannot be undone")
+        expect(dialog).to_contain_text("all 2 cached revisions")
+        expect(dialog.locator(".delete-size")).to_contain_text("8.0 GiB")
+        assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
     expect(dialog.locator("[type=submit]")).to_be_disabled()
     dialog.locator("[name=confirmName]").fill("wrong")
     expect(dialog.locator("[type=submit]")).to_be_disabled()
@@ -66,6 +73,7 @@ def exercise(page, base, name, history):
     assert runtime.inspect(name)[0]["Id"] == saved.id
     menu.click()
     page.locator("[data-click=delete]").click()
+    expect(dialog).to_contain_text("Any mounted weights will stay on disk")
     dialog.locator("[name=confirmName]").fill(name)
     dialog.get_by_role("button", name="Delete model").click()
     expect(page.locator("#toast")).to_contain_text("Deleted " + name)

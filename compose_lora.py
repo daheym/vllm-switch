@@ -144,7 +144,7 @@ class ServicePlan:
                 "The trusted Compose file must be a regular file owned by the service user."
             )
         self.original = self.path.read_bytes().decode()
-        info = runtime.inspect(model.id)[0]
+        self.info = info = runtime.inspect(model.id)[0]
         labels = info["Config"]["Labels"]
         if runtime.compose_service(labels) != self.service:
             raise Problem("The container's Compose project changed.")
@@ -405,6 +405,8 @@ class ModelPlan(ServicePlan):
             ):
                 end -= 1
             del config["services"][self.service]
+            self.spec = spec
+            self.remaining_services = config["services"]
             if not config["services"]:
                 # YAML requires an explicit empty mapping for the last service.
                 for i in range(start):
@@ -412,7 +414,7 @@ class ModelPlan(ServicePlan):
                         lines[i] = lines[i].replace("services:", "services: {}", 1)
                         break
             self.proposed = "".join(lines[:start] + lines[end:])
-            self.message = f"Deleted {model.name} and its Compose service. Mounted data kept."
+            self.message = f"Deleted {model.name} and its Compose service."
         else:
             self.proposed, spec["command"] = edit_limits(
                 self.original,

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import adapters
 import compose_lora
+import model_cache
 import runtime
 from runtime import Model, Problem
 
@@ -20,6 +21,58 @@ def display_name(value):
     if not isinstance(value, str) or len(value) > 96 or not value.isprintable():
         raise Problem("Use up to 96 printable characters for the display name.")
     return value.strip()
+
+
+class DeletePlan:
+    """Rebuild the warning from trusted state before touching a container or its cache."""
+
+    def __init__(self, model, models, data):
+        if model.unverified:
+            raise Problem("Restore the approved GB10 image pin before managing this engine.")
+        if any(other.variant_of == model.name for other in models):
+            raise Problem("Keep this base model while a GB10 variant uses its endpoint.")
+        self.model = model
+        self.compose = None
+        if data["action"] == "delete_compose":
+            self.compose = compose_lora.ModelPlan(model, data)
+            info = self.compose.info
+        else:
+            info = runtime.check_managed(model)
+        self.cache = model_cache.Cleanup(model, info, self.compose)
+        self.preview = {
+            "action": data["action"],
+            "id": model.id,
+            "name": model.name,
+            "repo": model.repo,
+            "cache": self.cache.preview,
+            "compose": self.compose.preview if self.compose else None,
+        }
+
+    def apply(self, ops, confirmation):
+        if confirmation != self.preview:
+            raise Problem("The model, configuration or cache changed. Review deletion again.")
+        if self.compose:
+            result = self.compose.apply(ops, confirmation["compose"])
+        else:
+            ops.progress(f"Deleting {self.model.title}…")
+            runtime.check_managed(self.model)
+            runtime.docker("rm", self.model.id, timeout=30)
+            result = f"Deleted {self.model.name}."
+        # Docker removal is the point of no return. A cleanup error must never
+        # trigger a Compose rollback or leave the user thinking nothing changed.
+        ops.progress(f"Cleaning up {self.model.title}…")
+        errors = []
+        try:
+            result += " " + self.cache.apply()
+        except Problem as error:
+            errors.append(f"Cache cleanup incomplete. {error}")
+        try:
+            ops.save_name(self.model.name, "")
+        except Problem as error:
+            errors.append(str(error))
+        if errors:
+            raise Problem(" ".join([result, *errors]))
+        return result
 
 
 class Operations:
@@ -151,10 +204,13 @@ class Operations:
 
     @staticmethod
     def model_preview(data):
-        if data.get("action") not in ("edit_compose", "delete_compose"):
-            raise Problem("Unknown Compose action.")
-        for model in runtime.discover(probe=False)[0]:
+        if data.get("action") not in ("edit_compose", "delete_compose", "delete"):
+            raise Problem("Unknown model action.")
+        models = runtime.discover(probe=False)[0]
+        for model in models:
             if model.id == data.get("id"):
+                if data["action"] in ("delete", "delete_compose"):
+                    return DeletePlan(model, models, data).preview
                 return compose_lora.ModelPlan(model, data).preview
         raise Problem("The model is no longer available. Refresh and retry.")
 
@@ -231,14 +287,15 @@ class Operations:
         for item in models.values():
             if item.name in (self.names or {}):
                 item.title = self.names[item.name]
-        if action in ("delete", "delete_compose") and data.get("confirmName") != model.name:
-            raise Problem("Confirm the exact container name before deleting it.")
-        if action in ("edit_compose", "delete_compose"):
+        if action in ("delete", "delete_compose"):
+            if data.get("confirmName") != model.name:
+                raise Problem("Confirm the exact container name before deleting it.")
+            self.progress(f"Checking {model.title} and its cached weights…")
+            plan = DeletePlan(model, models.values(), data)
+            return plan.apply(self, data.get("confirmation"))
+        if action == "edit_compose":
             self.progress(f"Checking {model.title} in Compose…")
-            message = compose_lora.ModelPlan(model, data).apply(self, data.get("confirmation"))
-            if action == "delete_compose":
-                self.save_name(model.name, "")
-            return message
+            return compose_lora.ModelPlan(model, data).apply(self, data.get("confirmation"))
         if action == "edit":
             self.progress(f"Updating {model.title}…")
             runtime.create(
@@ -248,14 +305,6 @@ class Operations:
                 lan_ip=self.lan_ip,
             )
             return f"Updated {model.name}. Start it to use the new settings."
-        if action == "delete":
-            if any(other.variant_of == model.name for other in models.values()):
-                raise Problem("Keep this base model while a GB10 variant uses its endpoint.")
-            self.progress(f"Deleting {model.title}…")
-            runtime.check_managed(model)
-            runtime.docker("rm", model.id, timeout=30)
-            self.save_name(model.name, "")
-            return f"Deleted {model.name}. Cached weights and mounted files kept."
         if action == "save_lora":
             self.check_idle(model)
             self.progress(f"Checking {model.title} and the adapter…")
@@ -303,7 +352,7 @@ class Operations:
         for peer in models.values():
             if peer.id == target or peer.id in ids or not (peer.active or peer.status == "paused"):
                 continue
-            if model.variant_of == peer.name or peer.variant_of == model.name:
+            if (model.variant_of or model.name) == (peer.variant_of or peer.name):
                 raise Problem(
                     "These variants share an endpoint. Switch away from the running one first."
                 )

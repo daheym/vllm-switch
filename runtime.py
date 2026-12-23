@@ -247,7 +247,7 @@ class Model:
         name = c["Name"].lstrip("/")
         labels = cfg.get("Labels") or {}
         is_gb10 = gb10.declared(c)
-        unverified = cfg["Image"] == gb10.IMAGE and not gb10.recognized(c)
+        unverified = cfg["Image"] in (gb10.IMAGE, gb10.TUNED_IMAGE) and not gb10.recognized(c)
         managed = (
             not unverified
             and labels.get("model-webui.created") == "true"
@@ -288,7 +288,9 @@ class Model:
                 drafts, batch = 3, 8192
         title = pretty(alias, repo)
         if variant_of:
-            title += " · GB10 " + labels["model-webui.profile"].split("-")[-1].upper()
+            profile = labels["model-webui.profile"]
+            suffix = {"nemochonk-fast": "Fast", "nemochonk-bf16head": "BF16 head"}
+            title += " · GB10 " + suffix.get(profile, profile.split("-")[-1].upper())
         restart = host.get("RestartPolicy") or {}
         policy = restart.get("Name") or "no"
         if policy == "on-failure" and restart.get("MaximumRetryCount"):
@@ -380,8 +382,10 @@ class Model:
             )
         }
         result["has_key"] = bool(self.key)
-        if self.profile in gb10.PROFILES:
+        if self.profile in gb10.PROFILES or self.profile in gb10.TUNED:
             result.update(draft_tokens=self.draft_tokens, batch_tokens=self.batch_tokens)
+        if self.profile in gb10.TUNED:
+            result["fixed_profile"] = True
         result["default_title"] = self.title
         result["display_name"] = (display_names or {}).get(self.name, "")
         result["title"] = result["display_name"] or self.title
@@ -515,7 +519,9 @@ def discover(probe=True):
             webids.append(ident)
         elif (allowed and name in allowed) or (not allowed and repo == IMAGE):
             ids.append(ident)
-        elif not allowed and (image == gb10.IMAGE or label == gb10.RUNTIME):
+        elif not allowed and (
+            image in (gb10.IMAGE, gb10.TUNED_IMAGE) or label in (gb10.RUNTIME, gb10.TUNED_RUNTIME)
+        ):
             gb10_ids.append(ident)
     models, webui, network = [], None, None
     containers = inspect(*ids, *gb10_ids, *webids)
@@ -780,19 +786,21 @@ def api_settings(data, *, lan_ip, network, registration, previous):
 
 def create_variant(model, profile):
     """Make an interchangeable GB10 engine. Credentials stay on this server."""
-    if not isinstance(profile, str) or profile not in gb10.PROFILES:
+    if not isinstance(profile, str) or (profile not in gb10.PROFILES and profile not in gb10.TUNED):
         raise Problem("Choose an installed GB10 profile.")
     if not model.endpoint or not model.budget or not model.context:
         raise Problem("The original model has no fixed endpoint, budget or context.")
+    tuned = profile in gb10.TUNED
+    suffix = "-" + profile.removeprefix("nemochonk-") if tuned else ""
     return create(
         {
-            "name": model.name + "-gb10",
+            "name": model.name + "-gb10" + suffix,
             "repo": model.repo,
             "profile": profile,
-            "image": gb10.IMAGE,
-            "budget": round(model.budget * 100),
+            "image": gb10.TUNED_IMAGE if tuned else gb10.IMAGE,
+            "budget": gb10.TUNED_BUDGET if tuned else round(model.budget * 100),
             "port": model.endpoint[1],
-            "context": model.context,
+            "context": gb10.TUNED_CONTEXT if tuned else model.context,
             "access": "webui",
             "network": model.api_network,
         },
@@ -822,26 +830,49 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
     profile = data.get("profile", previous.profile if previous else "standard")
     if not isinstance(profile, str):
         raise Problem("Choose a valid launch profile.")
+    if previous and previous.profile in gb10.TUNED:
+        raise Problem("This GB10 profile has fixed settings. Add a separate variant instead.")
+    tuned = profile in gb10.TUNED
     keep_tuning = previous and profile in gb10.PROFILES
     drafts = data.get("draftTokens", previous.draft_tokens if keep_tuning else 3)
     batch = data.get("batchTokens", previous.batch_tokens if keep_tuning else 8192)
-    command = server_command(repo, name, budget / 100, context, profile, drafts=drafts, batch=batch)
     if type(port) is not int or not 1024 <= port <= 65535:
         raise Problem("Choose a host port between 1024 and 65535.")
-    if image not in images():
+    if tuned:
+        # Only the authenticated variant action supplies variant_of. Never take it from data.
+        if (
+            not variant_of
+            or previous
+            or image != gb10.TUNED_IMAGE
+            or repo != gb10.CHECKPOINT
+            or budget != gb10.TUNED_BUDGET
+            or context != gb10.TUNED_CONTEXT
+            or "draftTokens" in data
+            or "batchTokens" in data
+        ):
+            raise Problem("Add this fixed GB10 profile from the stock NemoChonk model.")
+        pin = gb10.pinned(image)
+        if not pin or docker("image", "inspect", "-f", "{{.Id}}", image) != pin:
+            raise Problem("Check the installed tuned GB10 image and its approved pin.")
+    elif image not in images():
         raise Problem("Select an installed vLLM image.")
-    optimized = profile in gb10.PROFILES
+    optimized = profile in gb10.PROFILES or tuned
     offline = data.get("offline", previous.offline if previous else False)
     if not isinstance(offline, bool):
         raise Problem("Choose whether to use cached Hugging Face files only.")
     offline = offline or optimized
-    if optimized != (image == gb10.IMAGE):
+    if not tuned and optimized != (image == gb10.IMAGE):
         raise Problem("Select the pinned GB10 image only with a GB10 launch profile.")
     if optimized and (data.get("adapters") or (previous and previous.fixed_adapters)):
         raise Problem("The GB10 launch profiles do not support startup adapters.")
     models, _, network = discover(probe=False)
     variant_of = previous.variant_of if previous else variant_of
     alias = variant_of or name
+    command = (
+        gb10.tuned_command(profile, alias)
+        if tuned
+        else server_command(repo, alias, budget / 100, context, profile, drafts=drafts, batch=batch)
+    )
     if variant_of:
         base = next((m for m in models if m.name == variant_of), None)
         if not (
@@ -864,9 +895,6 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
         ):
             raise Problem("The GB10 variant must share the original model’s private endpoint.")
         host, shared, key = "127.0.0.1", network, base.key
-        command = server_command(
-            repo, alias, budget / 100, context, profile, drafts=drafts, batch=batch
-        )
     else:
         host, shared, key = api_settings(
             data,
@@ -879,6 +907,19 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
         if previous and m.id == previous.id:
             continue
         if variant_of and m.name == variant_of:
+            continue
+        if variant_of and m.variant_of == variant_of:
+            if (
+                not m.managed
+                or m.alias != alias
+                or m.repo != repo
+                or m.key != key
+                or m.endpoint != (host, port)
+                or m.api_network != shared
+            ):
+                raise Problem("Verify the other GB10 variant’s pin and private endpoint.")
+            if m.profile == profile or (not tuned and m.profile in gb10.PROFILES):
+                raise Problem("This GB10 variant already exists. Select it under Variants.")
             continue
         if previous and m.variant_of == previous.name:
             if (

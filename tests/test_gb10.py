@@ -115,6 +115,97 @@ class GB10Tests(unittest.TestCase):
         )
         stack.enter_context(patch("runtime.images", return_value=[self.base.image, gb10.IMAGE]))
 
+    def test_tuned_profiles_share_only_the_base_endpoint_and_tuned_image(self):
+        alt = base("nemo-gb10", "nemochonk-e32")
+        alt.variant_of, alt.status = "nemo", "serving"
+        self.discover.return_value = ([self.base, alt], "web", "lab")
+        pin = "sha256:" + "6" * 64
+        self.docker.return_value = pin
+        with patch.dict(os.environ, VLLM_GB10_TUNED_IMAGE_ID=pin):
+            for profile in gb10.TUNED:
+                with self.subTest(profile=profile):
+                    name = runtime.create_variant(self.base, profile)
+                    self.assertEqual(name, "nemo-gb10-" + profile.split("-")[-1])
+                    cmd = self.docker.call_args.args
+                    self.assertEqual(runtime.option(cmd, "--served-model-name"), "nemo")
+                    self.assertEqual(runtime.option(cmd, "--network-alias"), "nemo")
+                    self.assertEqual(runtime.option(cmd, "--publish"), "127.0.0.1:8003:8000")
+                    self.assertEqual(runtime.option(cmd, "--max-num-seqs"), "10")
+                    self.assertEqual(runtime.option(cmd, "--max-model-len"), "304640")
+                    self.assertIn(gb10.TUNED_IMAGE, cmd)
+                    self.assertIn(gb10.TUNED_CACHE + ":/root/.cache", cmd)
+                    self.assertNotIn(self.base.key, " ".join(cmd))
+                    self.assertEqual(
+                        self.docker.call_args.kwargs["env"]["VLLM_API_KEY"], self.base.key
+                    )
+                    self.assertNotIn("VLLM_DISABLED_KERNELS", " ".join(cmd))
+                    spec = json.loads(runtime.option(cmd, "--speculative-config"))
+                    self.assertEqual(spec["draft_lm_head_quantization"], "nvfp4")
+                    self.assertEqual(
+                        spec["num_speculative_tokens_per_batch_size"], [[1, 4, 2], [5, 10, 1]]
+                    )
+                    targets = json.loads(runtime.option(cmd, "--quantization-config"))["targets"]
+                    self.assertEqual(
+                        "fp8_per_channel" in targets.values(), profile == "nemochonk-fast"
+                    )
+                    peer = base(name, profile)
+                    peer.variant_of = self.base.name
+                    self.discover.return_value[0].append(peer)
+                    with self.assertRaisesRegex(Problem, "already exists"):
+                        runtime.create_variant(self.base, profile)
+                    with self.assertRaisesRegex(Problem, "share an endpoint"):
+                        Operations(Path("/nonexistent/history.json")).run(
+                            {"action": "start", "id": peer.id}
+                        )
+
+    def test_tuned_pin_and_link_are_required(self):
+        with (
+            patch.dict(os.environ, VLLM_GB10_TUNED_IMAGE_ID=""),
+            self.assertRaisesRegex(Problem, "pin"),
+        ):
+            runtime.create_variant(self.base, "nemochonk-fast")
+        self.docker.assert_not_called()
+        with patch.dict(os.environ, VLLM_GB10_TUNED_IMAGE_ID=self.image_id):
+            with self.assertRaisesRegex(Problem, "pin"):
+                runtime.create_variant(self.base, "nemochonk-fast")
+            self.docker.return_value = self.image_id
+            sibling = base("nemo-gb10", "nemochonk-e32")
+            sibling.variant_of = "nemo"
+            sibling.key = "different"
+            self.discover.return_value[0].append(sibling)
+            with self.assertRaisesRegex(Problem, "private endpoint"):
+                runtime.create_variant(self.base, "nemochonk-fast")
+            with self.assertRaisesRegex(Problem, "stock NemoChonk"):
+                runtime.create(
+                    {
+                        "name": "test",
+                        "repo": gb10.CHECKPOINT,
+                        "profile": "nemochonk-fast",
+                        "image": gb10.TUNED_IMAGE,
+                        "variant_of": "nemo",
+                        "port": 8003,
+                        "budget": 75,
+                        "context": 304640,
+                    }
+                )
+            self.assertTrue(all(c.args[0] == "image" for c in self.docker.call_args_list))
+
+    def test_tuned_engine_cannot_use_the_original_image_pin(self):
+        labels = {
+            "model-webui.created": "true",
+            "model-webui.profile": "nemochonk-bf16head",
+            "local.switch.runtime": gb10.TUNED_RUNTIME,
+        }
+        doc = {"Image": self.image_id, "Config": {"Image": gb10.TUNED_IMAGE, "Labels": labels}}
+        self.assertTrue(gb10.declared(doc))
+        pin = "sha256:" + "6" * 64
+        with patch.dict(os.environ, VLLM_GB10_TUNED_IMAGE_ID=pin):
+            self.assertFalse(gb10.recognized(doc))
+            doc["Image"] = pin
+            self.assertTrue(gb10.recognized(doc))
+            labels["model-webui.profile"] = "nemochonk-e32"
+            self.assertFalse(gb10.recognized(doc))
+
     def test_variant_commands(self):
         for profile in gb10.PROFILES:
             with self.subTest(profile=profile):

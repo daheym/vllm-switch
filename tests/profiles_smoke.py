@@ -99,6 +99,42 @@ def exercise(page, url, password, ops):
     assert not errors, errors
 
 
+def check_tuned(page, snapshot):
+    stock, alt = snapshot["models"]
+    fast = base("nemo-gb10-fast", "nemochonk-fast")
+    fast.variant_of = "nemo"
+    fast.image = gb10.TUNED_IMAGE
+    fast.title = "NemoChonk · GB10 Fast"
+    fast.context, fast.budget, fast.draft_tokens = 304640, 0.75, 2
+    models = [{**stock, "status": "stopped"}, {**alt, "status": "serving"}, fast.public()]
+    with patch.dict(snapshot, models=models):
+        page.reload()
+        card, dialog = page.locator("article"), page.locator("dialog")
+        card.locator(".variants").click()
+        dialog.locator("[data-variant=id-nemo-gb10-fast]").click()
+        expect(card.locator("[data-click=start]")).to_have_count(0)
+        card.locator("[data-click=switch]").click()
+        release = dialog.locator("input[name=release]")
+        expect(release).to_be_checked()
+        expect(release).to_have_value("id-nemo-gb10")
+        release.uncheck()
+        expect(dialog.locator("[type=submit]")).to_be_disabled()
+        dialog.get_by_role("button", name="Cancel").click()
+        card.locator(".more").click()
+        expect(card.locator("[data-click=edit]")).to_have_count(0)
+        card.locator(".menu [data-click=details]").click()
+        expect(dialog).to_contain_text("FP8 head")
+        page.keyboard.press("Escape")
+        card.locator(".variants").click()
+        dialog.locator("[data-variant=id-nemo]").click()
+        card.locator(".more").click()
+        card.locator("[data-click=variant]").click()
+        expect(dialog.locator("[name=profile] option")).to_have_count(1)
+        expect(dialog.locator("[name=profile]")).to_have_value("nemochonk-bf16head")
+        assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+        page.keyboard.press("Escape")
+
+
 def check_unverified(page, snapshot):
     stock, alt = snapshot["models"]
     models = [
@@ -189,6 +225,7 @@ def main():
                     pg = browser.new_page(viewport={"width": width, "height": 850})
                     pg.set_default_timeout(6000)
                     exercise(pg, f"https://{http.canonical_host}/", password, ops)
+                    check_tuned(pg, snapshot)
                     check_unverified(pg, snapshot)
                     pg.close()
                     print("Preset and variant browser checks passed at", width)

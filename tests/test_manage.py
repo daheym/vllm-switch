@@ -10,6 +10,7 @@ from unittest.mock import call, patch
 
 import adapters
 import compose_lora
+import model_cache
 import runtime
 from operations import Operations
 from runtime import Model, Problem
@@ -191,7 +192,7 @@ class ManagedTests(unittest.TestCase):
             [call("rename", "new", "example"), call("rm", "old", timeout=30)],
         )
 
-    def test_delete_requires_exact_name_and_id_and_keeps_volumes(self):
+    def test_delete_requires_exact_name_id_and_current_preview(self):
         for change in (
             {"confirmName": None},
             {"confirmName": "other"},
@@ -201,8 +202,107 @@ class ManagedTests(unittest.TestCase):
             with self.assertRaises(Problem):
                 self.ops.run({**self.delete, **change})
         self.docker.assert_not_called()
+        with self.assertRaisesRegex(Problem, "Review deletion"):
+            self.ops.run(self.delete)
+        self.delete["confirmation"] = self.ops.model_preview(self.delete)
+        self.assertEqual(self.delete["confirmation"]["cache"]["state"], "unsupported")
         self.ops.run(self.delete)
         self.docker.assert_called_once_with("rm", "old", timeout=30)
+
+    def cache_fixture(self):
+        self.info["Mounts"] = [
+            {
+                "Type": "volume",
+                "Name": model_cache.VOLUME,
+                "Destination": model_cache.HOME,
+                "Source": "/private/cache",
+                "RW": True,
+            }
+        ]
+        plan = {"state": "remove", "bytes": 1234, "revisions": 1, "version": "initial"}
+        self.docker.side_effect = lambda *a, **kw: json.dumps(plan) if a[0] == "run" else "old"
+        return plan
+
+    def test_delete_uses_server_mount_and_read_only_preview_before_cleanup(self):
+        self.cache_fixture()
+        data = dict(self.delete, repo="someone/else", path="/sensitive", volume="bad")
+        data["confirmation"] = self.ops.model_preview(data)
+        self.assertNotIn("/private/", json.dumps(data["confirmation"]))
+        self.assertIn("Removed cached weights", self.ops.run(data))
+        calls = self.docker.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["ps", "run", "ps", "run", "rm", "ps", "run"])
+        for i in (1, 3, 6):
+            args = calls[i].args
+            mount = runtime.option(args, "--mount")
+            self.assertEqual("readonly" in mount, i != 6)
+            self.assertIn("source=model-webui-cache,", mount)
+            self.assertEqual(args[-2], "org/model")
+            self.assertIn("--network=none", args)
+            self.assertNotIn("private-key", str(args))
+        self.assertIn("volume-subpath=hub", mount)
+
+    def test_no_cleanup_on_cache_change_or_docker_failure(self):
+        plan = self.cache_fixture()
+        self.delete["confirmation"] = self.ops.model_preview(self.delete)
+        plan["version"] = "new"
+        with self.assertRaisesRegex(Problem, "Review deletion"):
+            self.ops.run(self.delete)
+        self.assertNotIn("rm", [c.args[0] for c in self.docker.call_args_list])
+        self.delete["confirmation"] = self.ops.model_preview(self.delete)
+        self.docker.side_effect = ["old", json.dumps(plan), Problem("rm failed")]
+        with self.assertRaisesRegex(Problem, "rm failed"):
+            self.ops.run(self.delete)
+        self.assertEqual(self.docker.call_args.args, ("rm", "old"))
+
+    def test_cache_error_after_delete_reports_partial_success_and_clears_display_name(
+        self,
+    ):
+        plan = self.cache_fixture()
+        self.ops.save_name("example", "Old title")
+        self.delete["confirmation"] = self.ops.model_preview(self.delete)
+        self.docker.side_effect = ["old", json.dumps(plan), "", "", Problem("failed")]
+        with self.assertRaisesRegex(Problem, "Deleted example. Cache cleanup incomplete"):
+            self.ops.run(self.delete)
+        self.assertEqual(self.ops.names, {})
+
+    def test_variant_and_other_users_keep_weights(self):
+        self.cache_fixture()
+        peer = deepcopy(self.info)
+        peer["Id"] = "hidden"
+        self.slots["inspect"].return_value = [self.info, peer]
+        for args in (
+            ["org/model"],
+            ["org/other", "--tokenizer", "org/model"],
+            ["org/other", "--lora-modules", "code=org/model"],
+            ["unknown"],
+        ):
+            peer["Config"]["Cmd"] = args
+            self.assertEqual(self.ops.model_preview(self.delete)["cache"]["state"], "shared")
+        self.model.variant_of = "base"
+        self.assertEqual(self.ops.model_preview(self.delete)["cache"]["state"], "variant")
+        self.assertFalse(any(c.args[0] == "run" for c in self.docker.call_args_list))
+        self.model.variant_of = None
+        peer["Config"]["Cmd"] = ["org/model-v2"]
+        self.assertEqual(self.ops.model_preview(self.delete)["cache"]["state"], "remove")
+        peer["Mounts"][0]["Source"] = "/another/cache"
+        peer["Config"]["Cmd"] = ["org/model"]
+        self.assertEqual(self.ops.model_preview(self.delete)["cache"]["state"], "remove")
+
+    def test_unknown_mounts_overrides_and_local_paths_never_start_worker(self):
+        self.cache_fixture()
+        mount = self.info["Mounts"][0]
+        for changed in ({"Type": "bind"}, {"Name": "other"}, {"RW": False}):
+            with patch.dict(mount, changed):
+                self.assertEqual(
+                    self.ops.model_preview(self.delete)["cache"]["state"], "unsupported"
+                )
+        for repo in ("../escape", "/models/hub", "org/../../data", "local"):
+            self.model.repo = repo
+            self.assertEqual(self.ops.model_preview(self.delete)["cache"]["state"], "unsupported")
+        self.model.repo = "org/model"
+        self.info["Config"]["Env"].append("HF_HUB_CACHE=/custom")
+        self.assertEqual(self.ops.model_preview(self.delete)["cache"]["state"], "unsupported")
+        self.docker.assert_not_called()
 
     def test_lan_uses_server_address_and_keeps_key_private(self):
         self.ops.lan_ip = "192.168.10.5"

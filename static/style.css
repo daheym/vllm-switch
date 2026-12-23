@@ -162,6 +162,11 @@ footer .dot { width: 6px; height: 6px }
 .budget-hint strong { color: var(--mint); font-variant-numeric: tabular-nums }
 .field:has([name=confirmName]) { overflow-wrap: anywhere }
 .field [name=confirmName] { font-family: var(--mono) }
+.delete-warning { margin: 14px 0; padding: 12px 14px; border-radius: 12px; background: #382827; border: 1px solid #66423a }
+.delete-warning p { color: #f0ccc6 }
+.delete-warning strong { color: var(--danger) }
+.delete-size { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid #66423a }
+.delete-size strong { white-space: nowrap; font-size: 17px }
 .model-note { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--edge) }
 body:has(dialog[open]) { overflow: hidden }
 dialog { background: #232325; color: inherit; width: min(460px, calc(100% - 32px)); padding: 24px; border: 1px solid #404044; border-radius: 22px; box-shadow: 0 24px 100px #0006; max-height: 90dvh }

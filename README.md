@@ -115,7 +115,7 @@ For a new installation, enter the setup code and choose a separate password of a
 | **Serve only** | Stop selected peers while the current model keeps serving. |
 | **Stop** | Release memory and preserve the container and its settings. |
 | **⋯ → Edit model** | Change a stopped or failed model's settings. The replacement stays stopped until you start it. |
-| **⋯ → Delete model** | Type the container name to remove one stopped or failed model. Cached weights stay on disk. |
+| **⋯ → Delete model** | Review the disk estimate and type the container name to permanently remove a stopped or failed model and its unshared cached weights. |
 | **Sleep / Wake** | Offload or restore weights on a server with [sleep mode](https://docs.vllm.ai/en/stable/features/sleep_mode/) enabled. |
 | **Weights** | Choose the base model or an advertised [LoRA adapter](https://docs.vllm.ai/en/stable/features/lora/) for new chats opened from this browser. |
 | **+ LoRA** | Review and save a startup adapter for an existing Compose model. |
@@ -148,7 +148,7 @@ If Pi already connects to Open WebUI, select the desired variant and **Weights**
 
 Start NemoChonk on its own first. The [checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/main) takes about 63 GB on disk. Switch allows two hours for startup with this profile and 15 minutes by default for other models. The `--startup-timeout` option overrides both in seconds.
 
-The optional [GB10 launch profiles](gb10-runtime/README.md) require a reviewed local image, a host pin and the exact cached checkpoint. Use **Add GB10 variant** on a private stock NemoChonk model to share its existing model ID, credential and endpoint. Both variants appear under **Variants**. Select one and confirm **Switch**. Keep the original as a fallback.
+The optional [GB10 launch profiles](gb10-runtime/README.md) require reviewed local images, host pins and the exact cached checkpoint. Use **Add GB10 variant** on a private stock NemoChonk model to share its existing model ID, credential and endpoint. You can keep an editable E32/E/B engine, Fast and BF16 head together. Fast and BF16 head share one additional image. Select any engine under **Variants** and confirm **Switch**. Keep the original as a fallback.
 
 ### Choose API access
 
@@ -168,7 +168,13 @@ Use **Generate** and the copy button to save a new key before submitting. Switch
 
 ### Edit or delete a model
 
-Select the variant you want to change, then open its **⋯** menu. Stop a running model first. A failed model is already stopped. Both actions remove the old container's writable layer, including files stored only inside it. Docker images, mounted data, adapters and cached weights are kept. Deletion leaves any Open WebUI connection in place.
+Select the variant you want to change, then open its **⋯** menu. Stop a running model first. A failed model is already stopped. Both actions remove the old container's writable layer, including files stored only inside it. Editing keeps the cached weights.
+
+**Delete model is permanent.** Archive any weights you want to keep first. Review the warning, check the estimated disk space and type the exact container name. When this is the last user of the repository in that cache, Switch removes **all cached revisions** and unfinished downloads for the model. Reinstalling an offline model requires a backup or another download. The Compose backup contains configuration only.
+
+Switch checks stopped and running containers and the other services in the trusted Compose project. Deleting a GB10 variant keeps its base checkpoint. Remove linked variants before deleting the base. The Hugging Face cache manager preserves blobs referenced by other repositories. Docker images, volumes, local adapters, templates, kernel caches and Open WebUI connections stay in place.
+
+Cleanup supports the standard `model-webui-cache` volume and a verified Compose bind mount at `/root/.cache/huggingface` using the local vLLM image. The warning tells you when weights will stay on disk. Avoid external downloads and container changes during deletion. Switch checks the preview again before removing the container, then cleans the cache. If cleanup fails after removal, check **Activity** for the result before attempting further changes.
 
 **Models added in Switch** support editing API access, memory budget, context window, host port, installed image and Hugging Face model ID. Startup adapters pin their base model. Switch keeps the container name, served ID and startup adapters. Saving stages a replacement before removing the old container. Choose **Start** when ready to load the new settings.
 
@@ -280,8 +286,11 @@ python3 tests/profiles_smoke.py
 python3 tests/manage_smoke.py
 python3 tests/docker_smoke.py
 python3 tests/compose_smoke.py
+python3 tests/cache_smoke.py vllm/vllm-openai:YOUR_LOCAL_TAG
 python3 tests/registration_smoke.py "$(docker inspect -f '{{.Image}}' open-webui)" --browser
 ```
+
+The cache smoke test needs a local vLLM image with Hugging Face shared-blob support. It creates tiny disposable caches and verifies both deletion paths without loading a model or using the GPU.
 
 ## License
 
