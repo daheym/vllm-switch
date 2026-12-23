@@ -133,6 +133,8 @@ class Dashboard(BaseHTTPRequestHandler):
                         raise Problem("Model changed. Refresh and retry.")
                 if path == "/api/adapters/inspect":
                     return self.send(200, adapters.resolve(data.get("source")).public())
+                if path == "/api/images/parsers":
+                    return self.send(200, runtime.image_parsers(data.get("image")))
                 if path == "/api/action" and data.get("action") == "variant" and not login:
                     return self.send(403, {"error": "Creating a linked variant requires sign-in."})
                 if path == "/api/models/preview" and data.get("action") == "delete":
@@ -159,6 +161,7 @@ class Dashboard(BaseHTTPRequestHandler):
                         "login": bool(login),
                         "compose_file": os.environ.get("VLLM_COMPOSE_FILE") if login else None,
                         "reasoning_repos": list(presets.REPOS) if login else [],
+                        "tool_profiles": runtime.TOOL_PROFILES,
                         "profiles": gb10.PROFILES if gb10.pinned() else {},
                         "tuned_profiles": gb10.TUNED if gb10.pinned(gb10.TUNED_IMAGE) else {},
                         **ops.state(),

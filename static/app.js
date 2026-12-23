@@ -631,7 +631,8 @@ function showDetails(m) {
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
     ...(m.profile?.startsWith('nemochonk') ? [['Launch profile', state.profiles?.[m.profile] || state.tuned_profiles?.[m.profile] || (m.unverified ? m.profile : 'Mistral · NemoChonk Nano')]] : []),
-    ...(m.profile === 'qwen35' ? [['Launch profile', 'Qwen3.5 · native reasoning and tools']] : []),
+    ...(m.profile === 'gemma4' || m.profile === 'qwen35' ? [['Launch profile', state.tool_profiles[m.profile].title]] : []),
+    ...(m.profile === 'tools' ? [['Tool parser', m.tool_parser], ['Reasoning parser', m.reasoning_parser || 'Off']] : []),
     ...(m.draft_tokens ? [['MTP draft tokens', m.fixed_profile ? '2 for 1–4 chats, 1 for 5–10' : m.draft_tokens], ['Batch token limit', m.batch_tokens.toLocaleString()]] : []),
     ['Docker restart', m.restart_policy || 'no'],
     ['Hugging Face', m.offline ? 'Cached files only' : 'Downloads allowed'],
@@ -1024,11 +1025,8 @@ function setupAccess(form, model) {
   };
 }
 
-const qwen35Repo = 'Qwen/Qwen3.5-4B';
 const launchProfile = `<label class="field">Launch profile<select name="profile">
   <option value="standard">Standard · Safetensors</option>
-  <option value="nemochonk">Mistral · NemoChonk Nano (GB10)</option>
-  <option value="qwen35">Qwen3.5 4B · reasoning and tools</option>
 </select></label>
 <p class="hint profile-note" hidden>Requires a vLLM build with Mistral 5 support. Includes tool calling, reasoning and MTP. Start this model alone the first time. The weights take about 63 GB.</p>
 <div class="pair gb10-tuning" hidden>
@@ -1040,6 +1038,79 @@ const launchProfile = `<label class="field">Launch profile<select name="profile"
   </select></label>
 </div>`;
 
+const parserFields = `<div class="parser-fields" hidden>
+  <div class="pair" hidden>
+    <label class="field">Tool parser<select name="toolParser" required disabled></select></label>
+    <label class="field">Reasoning parser<select name="reasoningParser" disabled></select></label>
+  </div>
+  <p class="hint" role="status"></p>
+  <details hidden><summary>Tool calling flags</summary><pre></pre></details>
+</div>`;
+
+function setupParsers(form, model) {
+  const {image, profile, toolParser, reasoningParser} = form.elements;
+  const panel = form.querySelector('.parser-fields');
+  const status = panel.querySelector('[role=status]');
+  const details = panel.querySelector('details');
+  let tag, inventory;
+  const populate = (select, names, empty, saved) => {
+    const value = select.options.length ? select.value : saved;
+    select.replaceChildren(new Option(empty, ''), ...names.map(name => new Option(name, name)));
+    if (names.includes(value)) select.value = value;
+  };
+  const update = () => {
+    const manual = profile.value === 'tools';
+    const preset = state.tool_profiles[profile.value];
+    image.setCustomValidity('');
+    panel.hidden = !manual && !preset;
+    panel.querySelector('.pair').hidden = !manual;
+    toolParser.disabled = reasoningParser.disabled = !manual;
+    if (panel.hidden) return;
+    if (tag !== image.value) {
+      tag = image.value;
+      inventory = undefined;
+      const selected = tag;
+      request('images/parsers', {image:tag}).catch(() => null).then(result => {
+        if (tag !== selected || !form.isConnected) return;
+        inventory = result;
+        populate(toolParser, result?.tools || [], 'Select parser', model?.tool_parser);
+        populate(reasoningParser, result?.reasoning || [], 'Off', model?.reasoning_parser);
+        update();
+        form.dispatchEvent(new Event('input'));
+      });
+    }
+    const flags = manual ? ['--enable-auto-tool-choice', '--tool-call-parser', toolParser.value,
+      ...(reasoningParser.value ? ['--reasoning-parser', reasoningParser.value] : [])] : preset.flags;
+    details.hidden = manual && !(inventory && toolParser.value);
+    panel.querySelector('pre').textContent = flags.join(' ').replaceAll(' --', '\n--');
+    let message, error = '';
+    if (inventory === undefined) {
+      message = 'Checking the local image…';
+      if (manual) error = message;
+    } else if (!inventory) {
+      message = manual ? 'Could not list parsers. Choose another image or a built-in profile.' :
+        'Could not verify this image. Check that it supports the flags below before saving.';
+      if (manual) error = message;
+    } else {
+      const missing = [];
+      for (const [flag, names, title] of [['--tool-call-parser', inventory.tools, 'tool parser'],
+        ['--reasoning-parser', inventory.reasoning, 'reasoning parser']]) {
+        const index = flags.indexOf(flag);
+        if (index >= 0 && flags[index+1] && !names.includes(flags[index+1])) missing.push(flags[index+1] + ' ' + title);
+      }
+      if (flags.includes('--chat-template') && !inventory.gemma4_template) missing.push('Gemma 4 chat template');
+      if (missing.length) error = 'Missing ' + missing.join(' and ') + '. Change the image or launch profile.';
+      message = error || (manual ? 'Choose parsers that match the model’s chat template.' :
+        'Automatic tool calling enabled. Required parsers' + (flags.includes('--chat-template') ? ' and template' : '') + ' found.');
+    }
+    status.textContent = message;
+    status.classList.toggle('warning', !!error || inventory === null);
+    image.setCustomValidity(error);
+  };
+  toolParser.oninput = reasoningParser.oninput = update;
+  return update;
+}
+
 function setupProfile(form, nemoRepo, model, gb10) {
   const {profile, repo, budget, context, image} = form.elements;
   const name = form.elements.namedItem('name');
@@ -1050,27 +1121,37 @@ function setupProfile(form, nemoRepo, model, gb10) {
   const stockHelp = note.textContent;
   const hasVariant = model && state.models.some(peer => peer.variant_of === model.name);
   const variants = gb10 && !model?.lora_rank && !hasVariant ? state.profiles || {} : {};
+  const presets = state.tool_profiles;
+  for (const [key, preset] of Object.entries(presets)) profile.add(new Option(preset.title, key));
+  profile.add(new Option('Tool calling · choose parsers', 'tools'));
   for (const [value, title] of Object.entries(variants)) profile.add(new Option(title, value));
   const stock = [...image.options].find(o => o.value !== gb10);
   let stockImage = model?.image !== gb10 && model?.image || stock?.value;
   let customName = false;
+  const editedLimits = new Set();
+  for (const field of [budget, context]) field.addEventListener('input', () => editedLimits.add(field));
   if (name) name.oninput = () => customName = true;
   profile.value = model?.profile || (stock ? 'standard' : Object.keys(variants)[0]);
-  const matches = () => repo.value.trim().toLowerCase() === nemoRepo.toLowerCase();
-  const matchesQwen = () => repo.value.trim().toLowerCase() === qwen35Repo.toLowerCase();
+  const matches = id => repo.value.trim().toLowerCase() === id.toLowerCase();
+  const suggested = () => Object.keys(presets).find(key => presets[key].repos.some(matches));
   const isNemo = () => profile.value.startsWith('nemochonk');
   const optimized = () => Object.hasOwn(variants, profile.value);
+  const updateParsers = setupParsers(form, model);
   const update = () => {
     const nemo = isNemo(), fast = optimized();
-    note.hidden = !nemo && profile.value !== 'qwen35';
+    const match = suggested();
+    note.hidden = !nemo && profile.value !== 'standard';
     form.querySelector('.cache-only').hidden = fast;
     tuning.hidden = !fast;
     for (const select of tuning.querySelectorAll('select')) select.disabled = !fast;
-    note.textContent = profile.value === 'qwen35' ? 'Separates reasoning from the answer and enables Qwen tool calling. Use a recent vLLM image.' :
-      fast ? 'Uses the pinned local image and read-only NemoChonk checkpoint. Quantizes at startup. No extra weights download. Run alone first.' : stockHelp;
+    note.textContent = fast ? 'Uses the pinned local image and read-only NemoChonk checkpoint. Quantizes at startup. No extra weights download. Run alone first.' :
+      nemo ? stockHelp : match ? 'Tool calling is off. Select ' + presets[match].title + ' to enable it.' :
+      repo.value.includes('/') ? 'No matching profile. For automatic tool calling, choose parsers under Launch profile.' :
+      'Enter a model ID to match a profile, or choose parsers for automatic tool calling.';
     for (const option of image.options) option.disabled = (option.value === gb10) !== fast;
     if (fast) image.value = gb10;
     else if (image.value === gb10 && stockImage) image.value = stockImage;
+    updateParsers();
     if (name && !customName) {
       const base = repo.value.trim().split('/').pop().toLowerCase().replace(/[^a-z0-9]+/g,'-');
       name.value = fast ? 'vllm-' + profile.value : nemo ? 'vllm-nemochonk-nano-95b-a7b' : base ? ('vllm-' + base).slice(0,63) : '';
@@ -1084,28 +1165,35 @@ function setupProfile(form, nemoRepo, model, gb10) {
   };
   form.addEventListener('adapterschange', update);
   function applyProfile() {
-    const nemo = isNemo();
-    budget.value = nemo ? 65 : profile.value === 'qwen35' ? 15 : budget.defaultValue;
-    context.value = nemo ? 262144 : profile.value === 'qwen35' ? 131072 : context.defaultValue;
+    const e2b = profile.value === 'gemma4' && matches(presets.gemma4.repos[0]);
+    if (!model || !matches(model.repo)) {
+      if (!editedLimits.has(budget)) budget.value = isNemo() ? 65 : profile.value === 'qwen35' || e2b ? 15 : budget.defaultValue;
+      if (!editedLimits.has(context)) context.value = isNemo() ? 262144 : profile.value === 'qwen35' ? 131072 : e2b ? 128000 : context.defaultValue;
+    }
     update();
   }
   for (const option of profile.options) {
     option.disabled = (model?.variant_of && !Object.hasOwn(variants, option.value)) ||
       (hasVariant && option.value !== 'nemochonk') || (!stock && !Object.hasOwn(variants, option.value)) ||
-      (option.value !== 'standard' && repo.readOnly && !(option.value === 'qwen35' ? matchesQwen() : matches()));
+      (repo.readOnly && !['standard', 'tools'].includes(option.value) &&
+        (Object.hasOwn(variants, option.value) ? !matches(nemoRepo) : option.value !== suggested()));
   }
-  image.oninput = () => { if (!optimized()) stockImage = image.value; };
+  image.oninput = () => {
+    if (!optimized()) stockImage = image.value;
+    updateParsers();
+  };
   profile.oninput = () => {
-    if ((isNemo() && !matches()) || (profile.value === 'qwen35' && !matchesQwen())) {
-      repo.value = isNemo() ? nemoRepo : qwen35Repo;
+    const preset = presets[isNemo() ? 'nemochonk' : profile.value];
+    if (preset && !preset.repos.some(matches)) {
+      repo.value = preset.repos[0];
       repo.dispatchEvent(new Event('input', {bubbles:true}));
     }
     applyProfile();
   };
   repo.oninput = () => {
-    const next = matches() ? (optimized() ? profile.value : 'nemochonk') :
-      matchesQwen() && profile.value === 'qwen35' ? 'qwen35' : 'standard';
-    if (profile.value !== next) {
+    const next = profile.value === 'tools' || (optimized() && matches(nemoRepo)) ?
+      profile.value : suggested() || 'standard';
+    if (profile.value !== next || next === 'gemma4') {
       profile.value = next;
       applyProfile();
     } else update();
@@ -1122,7 +1210,7 @@ function modelSettings(images, port, model) {
   const percentage = model ? Math.round(model.budget * 100) || '' : 30;
   return `${compose ? '' : `<label class="field">Local image<select name="image">
       ${images.map(i => `<option ${i === model?.image ? 'selected' : ''}>${esc(i)}</option>`).join('')}
-    </select></label>`}
+    </select></label>${parserFields}`}
     <div class="pair">
       <label class="field">Memory budget (%)<input type="number" name="budget" value="${percentage}" min="1" max="100" required></label>
       ${compose ? '' : `<label class="field">Host port<input type="number" name="port" value="${port}" min="1024" max="65535" required></label>`}
@@ -1156,7 +1244,10 @@ function trackSettings(form, model, nemoRepo, gb10) {
     if (model) {
       const {image, repo, context, profile} = form.elements;
       const {draftTokens, batchTokens} = form.elements;
+      const {toolParser, reasoningParser} = form.elements;
       form.querySelector('[type=submit]').disabled = !accessChanged &&
+        (!toolParser || toolParser.disabled || (toolParser.value === model.tool_parser &&
+          reasoningParser.value === model.reasoning_parser)) &&
         (!draftTokens || draftTokens.disabled || (Number(draftTokens.value) === (model.draft_tokens ?? 3) &&
           Number(batchTokens.value) === (model.batch_tokens ?? 8192))) &&
         (!form.elements.offline || form.elements.offline.checked === !!model.offline) &&

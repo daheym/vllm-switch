@@ -13,6 +13,7 @@ import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import gb10
@@ -238,6 +239,8 @@ class Model:
     offline: bool = False
     draft_tokens: int = 3
     batch_tokens: int = 8192
+    tool_parser: str = ""
+    reasoning_parser: str = ""
 
     @classmethod
     def from_docker(cls, c):
@@ -334,6 +337,10 @@ class Model:
             offline=env.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "yes", "on", "true"),
             draft_tokens=drafts,
             batch_tokens=batch,
+            tool_parser=option(args, "--tool-call-parser", "")
+            if "--enable-auto-tool-choice" in args
+            else "",
+            reasoning_parser=option(args, "--reasoning-parser", ""),
         )
 
     @property
@@ -382,6 +389,8 @@ class Model:
             )
         }
         result["has_key"] = bool(self.key)
+        if self.managed and self.profile == "tools":
+            result.update(tool_parser=self.tool_parser, reasoning_parser=self.reasoning_parser)
         if self.profile in gb10.PROFILES or self.profile in gb10.TUNED:
             result.update(draft_tokens=self.draft_tokens, batch_tokens=self.batch_tokens)
         if self.profile in gb10.TUNED:
@@ -489,6 +498,52 @@ class Model:
 IMAGE = "vllm/vllm-openai"
 NEMOCHONK_REPO = gb10.CHECKPOINT
 QWEN35_REPO = "Qwen/Qwen3.5-4B"
+GEMMA4_REPOS = (
+    "google/gemma-4-E2B-it",
+    "google/gemma-4-E4B-it",
+    "google/gemma-4-26B-A4B-it",
+    "google/gemma-4-31B-it",
+)
+GEMMA4_TEMPLATE = "examples/tool_chat_template_gemma4.jinja"
+# The dashboard previews the same options that create and edit use. Keep the
+# original ordering for existing profiles so command verification still works.
+TOOL_PROFILES = {
+    "gemma4": {
+        "title": "Gemma 4 · reasoning and tools",
+        "repos": GEMMA4_REPOS,
+        "flags": (
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "gemma4",
+            "--reasoning-parser",
+            "gemma4",
+            "--chat-template",
+            GEMMA4_TEMPLATE,
+        ),
+    },
+    "qwen35": {
+        "title": "Qwen3.5 4B · reasoning and tools",
+        "repos": (QWEN35_REPO,),
+        "flags": (
+            "--reasoning-parser",
+            "qwen3",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "qwen3_coder",
+        ),
+    },
+    "nemochonk": {
+        "title": "Mistral · NemoChonk Nano (GB10)",
+        "repos": (NEMOCHONK_REPO,),
+        "flags": (
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "mistral",
+            "--reasoning-parser",
+            "mistral",
+        ),
+    },
+}
 WEBUI_IMAGE = "ghcr.io/open-webui/open-webui"
 LAN_NETWORKS = tuple(
     ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -514,6 +569,8 @@ def discover(probe=True):
     for line in lines.splitlines():
         ident, name, detail = line.split(" ", 2)
         image, _, label = detail.partition(" ")
+        if label == "parser-check":
+            continue
         repo = image.split("@")[0].split(":")[0].removeprefix("docker.io/")
         if (target and name == target) or (not target and repo == WEBUI_IMAGE):
             webids.append(ident)
@@ -678,6 +735,87 @@ def images():
     return result
 
 
+def image_parsers(image):
+    """Only inspect a stock local image. Cache by immutable ID, never by tag."""
+    if (
+        os.environ.get("VLLM_CONTAINERS")
+        or not isinstance(image, str)
+        or not image.startswith(IMAGE + ":")
+        or image not in images()
+    ):
+        raise Problem("Select an installed vLLM image.")
+    ident = docker("image", "inspect", "-f", "{{.Id}}", image)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", ident):
+        raise Problem("Could not verify the local image.")
+    return _parser_inventory(ident)
+
+
+@lru_cache(maxsize=32)
+def _parser_inventory(ident):
+    try:
+        result = json.loads(
+            docker(
+                "run",
+                "--rm",
+                "--pull=never",
+                "--log-driver=none",
+                "--network=none",
+                "--runtime=runc",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=32",
+                "--memory=128m",
+                "--user=65534:65534",
+                "--label",
+                "local.switch.runtime=parser-check",
+                "-i",
+                "--entrypoint",
+                "python3",
+                ident,
+                "-I",
+                "-B",
+                "-",
+                GEMMA4_TEMPLATE,
+                stdin=Path(__file__).with_name("parser_inventory.py").read_text(),
+                timeout=12,
+            )
+        )
+        if not isinstance(result, dict) or type(result.get("gemma4_template")) is not bool:
+            raise ValueError()
+        for key in ("tools", "reasoning"):
+            names = result.get(key)
+            if not isinstance(names, list) or not names or not all(parser_name(n) for n in names):
+                raise ValueError()
+        return {key: result[key] for key in ("tools", "reasoning", "gemma4_template")}
+    except (OSError, ValueError, Problem):
+        raise Problem("Could not read the parser registry in this vLLM image.") from None
+
+
+def parser_name(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", value)
+
+
+def check_parsers(image, args, *, manual):
+    try:
+        available = image_parsers(image)
+    except Problem:
+        if manual:
+            raise
+        # Older images may have different registries. Keep existing named profiles usable.
+        return
+    for flag, key in (("--tool-call-parser", "tools"), ("--reasoning-parser", "reasoning")):
+        name = option(args, flag)
+        if name and name not in available[key]:
+            raise Problem(
+                f"This image does not include {flag} {name}. Choose another image or profile."
+            )
+    if option(args, "--chat-template") == GEMMA4_TEMPLATE and not available["gemma4_template"]:
+        raise Problem(
+            "This image lacks the Gemma 4 chat template. Choose another image or profile."
+        )
+
+
 def validate_limits(budget, context):
     if not (
         type(budget) is int
@@ -688,7 +826,9 @@ def validate_limits(budget, context):
         raise Problem("Use 1–100% memory and a context of 128–2,097,152 tokens.")
 
 
-def server_command(repo, name, budget, context, profile="standard", *, drafts=3, batch=8192):
+def server_command(
+    repo, name, budget, context, profile="standard", *, drafts=3, batch=8192, tool="", reasoning=""
+):
     if type(drafts) is not int or drafts not in (1, 2, 3):
         raise Problem("Choose one, two or three MTP draft tokens.")
     if type(batch) is not int or batch not in (4096, 8192):
@@ -706,21 +846,27 @@ def server_command(repo, name, budget, context, profile="standard", *, drafts=3,
         "--max-model-len",
         str(context),
     ]
-    if profile == "standard":
-        return [*args, "--load-format", "safetensors"]
-    if profile == "qwen35":
-        if repo.lower() != QWEN35_REPO.lower():
-            raise Problem("Choose the Qwen3.5 4B model for this profile.")
+    if profile == "tools":
+        if not parser_name(tool) or (reasoning != "" and not parser_name(reasoning)):
+            raise Problem("Choose valid parsers for this image.")
         return [
             *args,
             "--load-format",
             "safetensors",
-            "--reasoning-parser",
-            "qwen3",
             "--enable-auto-tool-choice",
             "--tool-call-parser",
-            "qwen3_coder",
+            tool,
+            *(["--reasoning-parser", reasoning] if reasoning else []),
         ]
+    if tool != "" or reasoning != "":
+        raise Problem("Custom parsers require the manual tool calling profile.")
+    if profile == "standard":
+        return [*args, "--load-format", "safetensors"]
+    if profile in ("gemma4", "qwen35"):
+        settings = TOOL_PROFILES[profile]
+        if repo.lower() not in (model.lower() for model in settings["repos"]):
+            raise Problem("Choose a launch profile that matches the model ID.")
+        return [*args, "--load-format", "safetensors", *settings["flags"]]
     if not isinstance(profile, str) or (
         (profile != "nemochonk" and profile not in gb10.PROFILES)
         or repo.lower() != NEMOCHONK_REPO.lower()
@@ -738,11 +884,7 @@ def server_command(repo, name, budget, context, profile="standard", *, drafts=3,
         "mistral",
         "--load-format",
         "mistral",
-        "--enable-auto-tool-choice",
-        "--tool-call-parser",
-        "mistral",
-        "--reasoning-parser",
-        "mistral",
+        *TOOL_PROFILES["nemochonk"]["flags"],
         "--speculative-config",
         json.dumps({"method": "mtp", "num_speculative_tokens": drafts}, separators=(",", ":")),
     ]
@@ -868,11 +1010,27 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
     models, _, network = discover(probe=False)
     variant_of = previous.variant_of if previous else variant_of
     alias = variant_of or name
+    was_manual = previous and previous.profile == "tools"
+    keep_parsers = was_manual and profile == "tools"
+    tool = data.get("toolParser", previous.tool_parser if keep_parsers else "")
+    reasoning = data.get("reasoningParser", previous.reasoning_parser if keep_parsers else "")
     command = (
         gb10.tuned_command(profile, alias)
         if tuned
-        else server_command(repo, alias, budget / 100, context, profile, drafts=drafts, batch=batch)
+        else server_command(
+            repo,
+            alias,
+            budget / 100,
+            context,
+            profile,
+            drafts=drafts,
+            batch=batch,
+            tool=tool,
+            reasoning=reasoning,
+        )
     )
+    if profile == "tools" or profile in TOOL_PROFILES:
+        check_parsers(image, command, manual=profile == "tools")
     if variant_of:
         base = next((m for m in models if m.name == variant_of), None)
         if not (
@@ -949,6 +1107,10 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
             and previous.offline == offline
             and previous.draft_tokens == drafts
             and previous.batch_tokens == batch
+            and (
+                not keep_parsers
+                or (tool, reasoning) == (previous.tool_parser, previous.reasoning_parser)
+            )
         ):
             raise Problem("Change a model setting before saving.")
         if (
@@ -965,6 +1127,8 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
             previous.profile,
             drafts=previous.draft_tokens,
             batch=previous.batch_tokens,
+            tool=previous.tool_parser if was_manual else "",
+            reasoning=previous.reasoning_parser if was_manual else "",
         )
         if args[: len(original)] != original:
             raise Problem("The existing command differs from Switch’s settings. Check Docker.")
@@ -1014,7 +1178,11 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
         "DO_NOT_TRACK=1",
         "--label",
         "model-webui.created=true",
-        *(["--label", "model-webui.profile=qwen35"] if profile == "qwen35" else []),
+        *(
+            ["--label", f"model-webui.profile={profile}"]
+            if profile in ("qwen35", "gemma4", "tools")
+            else []
+        ),
         *(
             [
                 "--label",

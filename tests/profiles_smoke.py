@@ -96,6 +96,59 @@ def exercise(page, url, password, ops):
     expect(dialog.locator("[name=budget]")).to_have_value("15")
     expect(dialog.locator("[name=context]")).to_have_value("131072")
     expect(dialog.locator("[name=draftTokens]")).to_be_hidden()
+    profile = dialog.locator("[name=profile]")
+    repo = dialog.locator("[name=repo]")
+    image = dialog.locator("[name=image]")
+    panel = dialog.locator(".parser-fields")
+    repo.fill("google/gemma-4-E2B-it")
+    expect(profile).to_have_value("gemma4")
+    expect(dialog.locator("[name=budget]")).to_have_value("15")
+    expect(dialog.locator("[name=context]")).to_have_value("128000")
+    expect(panel).to_contain_text("template found")
+    panel.locator("summary").click()
+    for flag in (
+        "--enable-auto-tool-choice",
+        "--tool-call-parser gemma4",
+        "--reasoning-parser gemma4",
+        "--chat-template",
+    ):
+        expect(panel.locator("pre")).to_contain_text(flag)
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+    repo.fill("google/gemma-4-31B-it")
+    expect(dialog.locator("[name=budget]")).to_have_value("30")
+    dialog.locator("[name=context]").fill("65536")
+    repo.fill("google/gemma-4-E2B-it")
+    expect(dialog.locator("[name=context]")).to_have_value("65536")
+    image.select_option("vllm/vllm-openai:old")
+    expect(panel.locator(".warning")).to_contain_text("Missing")
+    assert not image.evaluate("el => el.checkValidity()")
+    profile.select_option("standard")
+    expect(panel).to_be_hidden()
+    expect(dialog.locator(".profile-note")).to_contain_text("Tool calling is off")
+    assert image.evaluate("el => el.checkValidity()")
+    image.select_option("vllm/vllm-openai:local")
+    repo.fill("google/gemma-4-31B-it")
+    expect(profile).to_have_value("gemma4")
+    expect(repo).to_have_value("google/gemma-4-31B-it")
+    repo.fill("Qwen/Qwen3.5-4B")
+    expect(profile).to_have_value("qwen35")
+    expect(panel.locator("pre")).to_contain_text("qwen3_coder")
+    repo.fill("org/other-model")
+    expect(profile).to_have_value("standard")
+    profile.select_option("tools")
+    expect(repo).to_have_value("org/other-model")
+    tool = dialog.locator("[name=toolParser]")
+    assert not tool.evaluate("el => el.checkValidity()")
+    tool.select_option("hermes")
+    expect(panel.locator("pre")).not_to_contain_text("--reasoning-parser")
+    dialog.locator("[name=reasoningParser]").select_option("qwen3")
+    expect(panel.locator("pre")).to_contain_text("--reasoning-parser qwen3")
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+    with page.expect_response("**/api/action"):
+        dialog.locator("[type=submit]").click()
+    data = ops.submit.call_args.args[0]
+    assert data["action"] == "create" and data["profile"] == "tools"
+    assert data["toolParser"] == "hermes" and data["reasoningParser"] == "qwen3"
     assert not errors, errors
 
 
@@ -214,7 +267,15 @@ def main():
             SecureServer(ipaddress.IPv4Interface("127.0.0.1/8"), 0, ctx, login, ops) as http,
             patch("runtime.snapshot", return_value=snapshot),
             patch("runtime.discover", return_value=([model, alt], "web", "lab")),
-            patch("runtime.images", return_value=[model.image, gb10.IMAGE]),
+            patch("runtime.images", return_value=[model.image, "vllm/vllm-openai:old", gb10.IMAGE]),
+            patch(
+                "runtime.image_parsers",
+                side_effect=lambda image: {
+                    "tools": ["mistral", "hermes", "qwen3_coder", "gemma4"],
+                    "reasoning": ["mistral", "qwen3", "gemma4"],
+                    "gemma4_template": image == model.image,
+                },
+            ),
             patch("gb10.pinned", return_value="test"),
             patch("adapters.catalog", return_value=[]),
             pw.chromium.launch(env={**os.environ, "HOME": folder}) as browser,

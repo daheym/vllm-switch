@@ -140,7 +140,17 @@ If Pi already connects to Open WebUI, select the desired variant and **Weights**
 
 ### Launch profiles
 
-**Standard · Safetensors** keeps the standard vLLM arguments. Images appear newest first. Tag a known working engine build separately before updating a moving tag such as `nightly`. Switch uses the selected local image and never pulls one on its own.
+Paste the Hugging Face ID in **Add model** to select a matching profile for Gemma 4, Qwen3.5 4B or NemoChonk. Open **Tool calling flags** below the local image to review the arguments before saving. To enable tools on an existing Switch model, stop it, choose **⋯ → Edit model**, select the profile, save and start it again.
+
+**Standard · Safetensors** leaves automatic tool calling off. Images appear newest first. Tag a known working engine build separately before updating a moving tag such as `nightly`. Switch uses the selected local image and never pulls one on its own.
+
+**Gemma 4 · reasoning and tools** supports Google's instruction-tuned E2B, E4B, 26B-A4B and 31B models. It uses [vLLM's Gemma 4 recipe](https://docs.vllm.ai/projects/recipes/en/stable/Google/Gemma4.html) with automatic tool choice, both `gemma4` parsers and the image's `examples/tool_chat_template_gemma4.jinja`. Choosing this profile on a blank form fills in `google/gemma-4-E2B-it` with a suggested 15% budget and 128,000 tokens. Check memory and context for your host and checkpoint.
+
+**Tool calling · choose parsers** keeps the model ID you enter. Select a tool parser and, optionally, a reasoning parser from the chosen image. Switch adds `--enable-auto-tool-choice`, `--tool-call-parser` and the optional `--reasoning-parser`. Check the model's documentation for the right combination. This option uses the checkpoint's own chat template.
+
+Switch checks stock images in a temporary read-only container without a GPU, network or model cache. It reads the parser registries and checks for the Gemma template, then caches the result by image ID. A missing required parser or template prevents saving that profile. If the registry layout is unfamiliar, Switch shows a warning and keeps built-in profiles available. The manual picker needs a readable registry. A successful check confirms the files exist. It cannot predict how reliably a model will use a tool.
+
+[Open WebUI's file tools](https://docs.openwebui.com/features/knowledge/) can send `tool_choice: "auto"` when you attach a PDF. If vLLM rejects that choice, enable a compatible tool profile. PDF text extraction and OCR are separate Open WebUI settings.
 
 **Qwen3.5 4B · reasoning and tools** loads [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) with the `qwen3` reasoning parser and `qwen3_coder` tool parser. Its suggested limits are 15% memory and 131,072 tokens. Confirm they fit the intended host. Direct API clients receive reasoning in a separate field. Select Standard · Safetensors instead for the generic command.
 

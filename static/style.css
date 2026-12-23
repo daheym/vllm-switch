@@ -205,6 +205,10 @@ dialog .icon { width: 30px; min-height: 30px }
 .field input, .field select, .preset-line input:not([type=radio]) { display: block; color: var(--text); width: 100%; min-height: 40px; border: 1px solid #47474a; border-radius: 10px; padding: 0 10px; background: #1d1d1e; margin-top: 6px; font-weight: 400; min-width: 0 }
 .pair { display: flex; gap: 12px; align-items: flex-end }
 .pair .field { margin: 0; min-width: 0 }
+.parser-fields { margin: -4px 0 14px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--edge); border-radius: 12px }
+.parser-fields .pair[hidden] + .hint { margin-top: 0 }
+.parser-fields summary { margin-top: 6px; font-size: 13px; color: var(--mint); cursor: pointer }
+.parser-fields pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); margin: 6px 0 0 }
 .api-access { margin: 16px 0 }
 .api-access > .field { margin-bottom: 6px }
 dialog:has(.api-access) { padding-bottom: 0; scroll-padding-bottom: 84px }

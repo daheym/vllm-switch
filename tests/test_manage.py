@@ -61,6 +61,14 @@ class ManagedTests(unittest.TestCase):
         for name, result in (
             ("discover", (self.models, None, "webui")),
             ("images", [image]),
+            (
+                "image_parsers",
+                {
+                    "tools": ["mistral", "qwen3_coder", "gemma4"],
+                    "reasoning": ["mistral", "qwen3", "gemma4"],
+                    "gemma4_template": True,
+                },
+            ),
             ("inspect", [self.info]),
             ("docker", None),
         ):
@@ -92,7 +100,11 @@ class ManagedTests(unittest.TestCase):
         self.assertNotIn("--trust-remote-code", args)
         self.assertIn("--enable-auto-tool-choice", args)
         for flag in (
-            "tokenizer-mode", "config-format", "load-format", "tool-call-parser", "reasoning-parser"
+            "tokenizer-mode",
+            "config-format",
+            "load-format",
+            "tool-call-parser",
+            "reasoning-parser",
         ):
             self.assertEqual(runtime.option(args, "--" + flag), "mistral")
         self.assertEqual(
@@ -112,6 +124,99 @@ class ManagedTests(unittest.TestCase):
         self.assertIn("model-webui.profile=nemochonk", replacement)
         self.assertEqual(runtime.option(replacement, "--max-model-len"), "128000")
         self.assertEqual(runtime.option(replacement, "--load-format"), "mistral")
+
+    def test_gemma4_tools_can_replace_a_standard_launch_and_survive_edits(self):
+        repo = "google/gemma-4-E2B-it"
+        for invalid in ("other/gemma-4-E2B-it", "google/gemma-4-E2B", "google/gemma-3-4b-it"):
+            with self.assertRaises(Problem):
+                runtime.server_command(invalid, "example", 0.15, 128000, "gemma4")
+        cfg = self.info["Config"]
+        cfg["Cmd"] = runtime.server_command(repo, "example", 0.15, 128000)
+        self.assertNotIn("--enable-auto-tool-choice", cfg["Cmd"])
+        self.models[:] = [Model.from_docker(self.info)]
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "repo": repo, "profile": "gemma4"})
+        args = self.docker.call_args_list[1].args
+        self.assertIn("model-webui.profile=gemma4", args)
+        self.assertIn("--enable-auto-tool-choice", args)
+        self.assertEqual(runtime.option(args, "--reasoning-parser"), "gemma4")
+        self.assertEqual(runtime.option(args, "--tool-call-parser"), "gemma4")
+        self.assertEqual(
+            runtime.option(args, "--chat-template"), "examples/tool_chat_template_gemma4.jinja"
+        )
+        self.assertNotIn("--trust-remote-code", args)
+        cfg["Cmd"] = list(args[args.index(repo) :])
+        cfg["Labels"]["model-webui.profile"] = "gemma4"
+        self.models[:] = [Model.from_docker(self.info)]
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run({**self.edit, "repo": repo, "context": 8192})
+        updated = self.docker.call_args_list[-4].args
+        self.assertIn("model-webui.profile=gemma4", updated)
+        self.assertEqual(runtime.option(updated, "--tool-call-parser"), "gemma4")
+
+    def test_missing_image_support_is_detected_before_replacement(self):
+        body = {**self.edit, "repo": runtime.GEMMA4_REPOS[0], "profile": "gemma4"}
+        inventory = self.slots["image_parsers"]
+        for key in ("tools", "reasoning", "gemma4_template"):
+            with (
+                self.subTest(key=key),
+                patch.dict(
+                    inventory.return_value,
+                    {key: False if key == "gemma4_template" else ["mistral"]},
+                ),
+                self.assertRaises(Problem),
+            ):
+                self.ops.run(body)
+        self.docker.assert_not_called()
+        inventory.side_effect = Problem("No registry.")
+        with self.assertRaisesRegex(Problem, "No registry"):
+            self.ops.run({**self.edit, "profile": "tools", "toolParser": "mistral"})
+        self.docker.assert_not_called()
+        self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+        self.ops.run(body)  # Existing built-in profiles remain available on older image layouts.
+
+    def test_manual_tools_use_only_installed_parsers(self):
+        body = {**self.edit, "profile": "tools", "toolParser": "qwen3_coder"}
+        for invalid in ("", "invented", "--api-key", "qwen3_coder --port", [], None, 123):
+            with self.subTest(invalid=invalid), self.assertRaises(Problem):
+                self.ops.run({**body, "toolParser": invalid})
+        for invalid in ("qwen3_coder", "--trust-remote-code", {}, None):
+            with self.subTest(invalid=invalid), self.assertRaises(Problem):
+                self.ops.run({**body, "reasoningParser": invalid})
+        with self.assertRaises(Problem):
+            self.ops.run({**body, "profile": "standard"})
+        self.docker.assert_not_called()
+        self.ops.run({**body, "action": "create", "port": 8003, "name": "new"})
+        args = self.docker.call_args.args
+        self.assertIn("model-webui.profile=tools", args)
+        self.assertIn("--enable-auto-tool-choice", args)
+        self.assertEqual(runtime.option(args, "--tool-call-parser"), "qwen3_coder")
+        self.assertNotIn("--reasoning-parser", args)
+
+    def test_manual_parser_only_edit_and_return_to_standard(self):
+        cfg = self.info["Config"]
+        cfg["Labels"]["model-webui.profile"] = "tools"
+        cfg["Cmd"] = runtime.server_command(
+            "org/model", "example", 0.15, 128000, "tools", tool="qwen3_coder", reasoning="qwen3"
+        )
+        self.models[:] = [Model.from_docker(self.info)]
+        public = self.models[0].public()
+        self.assertEqual(public["tool_parser"], "qwen3_coder")
+        self.assertEqual(public["reasoning_parser"], "qwen3")
+        with self.assertRaisesRegex(Problem, "Change a model setting"):
+            self.ops.run(self.edit)
+        for changes, parser, reasoning in (
+            ({"port": 8042}, "qwen3_coder", "qwen3"),
+            ({"reasoningParser": ""}, "qwen3_coder", None),
+            ({"toolParser": "gemma4"}, "gemma4", "qwen3"),
+            ({"profile": "standard"}, None, None),
+        ):
+            self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+            self.ops.run({**self.edit, **changes})
+            updated = self.docker.call_args_list[-4].args
+            self.assertEqual(runtime.option(updated, "--tool-call-parser"), parser)
+            self.assertEqual(runtime.option(updated, "--reasoning-parser"), reasoning)
+            self.assertEqual("--enable-auto-tool-choice" in updated, bool(parser))
 
     def test_qwen35_uses_native_tool_and_reasoning_parsers(self):
         with self.assertRaises(Problem):
