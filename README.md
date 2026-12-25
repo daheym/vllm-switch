@@ -149,7 +149,7 @@ If Pi already connects to Open WebUI, select the desired variant and **Weights**
 
 ### Launch profiles
 
-Paste the Hugging Face ID in **Add model** to select a matching profile for Gemma 4, Qwen3.5 4B or NemoChonk. Open **Tool calling flags** below the local image to review the arguments before saving. To enable tools on an existing Switch model, stop it, choose **⋯ → Edit model**, select the profile, save and start it again.
+Paste the Hugging Face ID in **Add model** to select a matching profile for Gemma 4, Muse Glimmer 1.5, Qwen3.5 4B or NemoChonk. Open **Tool calling flags** below the local image to review the arguments before saving. To enable tools on an existing Switch model, stop it, choose **⋯ → Edit model**, select the profile, save and start it again.
 
 **Standard · Safetensors** leaves automatic tool calling off. Images appear newest first. Tag a known working engine build separately before updating a moving tag such as `nightly`. Switch uses the selected local image and never pulls one on its own.
 
@@ -162,6 +162,10 @@ Switch checks stock images in a temporary read-only container without a GPU, net
 [Open WebUI's file tools](https://docs.openwebui.com/features/knowledge/) can send `tool_choice: "auto"` when you attach a PDF. If vLLM rejects that choice, enable a compatible tool profile. PDF text extraction and OCR are separate Open WebUI settings.
 
 **Qwen3.5 4B · reasoning and tools** loads [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) with the `qwen3` reasoning parser and `qwen3_coder` tool parser. Its suggested limits are 15% memory and 131,072 tokens. Confirm they fit the intended host. Direct API clients receive reasoning in a separate field. Select Standard · Safetensors instead for the generic command.
+
+**Muse Glimmer 1.5 30B NVFP4 · DFlash** selects `vllm/vllm-openai:muse-glimmer-15` when installed. Run `docker pull vllm/vllm-openai:muse-glimmer-15` on the host if needed. The [NVFP4 model](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) and its [DFlash assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) total about 19.3 GB. Cache both before enabling offline mode. Deleting the base model leaves the separate assistant repository cached.
+
+The [DGX Spark recipe](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B) suggests 70% memory, one GPU, both `muse_glimmer` parsers, automatic tool choice, 64 sequences and 15 speculative tokens. Leave context blank for `--max-model-len auto` or enter a fixed limit. Switch displays the resolved limit once vLLM is serving. The profile adds `--skip-mm-profiling` to avoid a long video warmup on each start. Image and video input stay enabled. Leave memory available for media because the startup estimate excludes their peak usage.
 
 **Mistral · NemoChonk Nano (GB10)** fills in `mistralai/NemoChonk-Nano-95B-A7B-Preview`, a 65% memory budget and 262,144 tokens. Pasting that model ID also selects the profile. Choose a build with [Mistral 5 support](https://github.com/vllm-project/vllm/pull/75326). The profile uses Mistral's tokenizer, configuration, checkpoint loader, tool and reasoning parsers, and three speculative tokens per step following the [DGX Spark recipe](https://github.com/vllm-project/vllm/blob/main/recipes/models/mistralai/NemoChonk-Nano-95B-A7B-Preview.yaml).
 
@@ -275,6 +279,7 @@ On a serving base model choose **⋯ → Reasoning presets**. Review the provide
 | --- | --- | --- | --- |
 | NemoChonk Nano 95B A7B Preview | low | high | max |
 | Inkling 2 Mini | low | high | max |
+| Muse Glimmer 1.5 30B NVFP4 | low | high | xhigh |
 | RadixArk Qwen4 35B A3B NVFP4 | low | high | xhigh |
 
 Qwen3.5 4B has two choices. **Fast** sets `chat_template_kwargs.enable_thinking` to false. **Think** sets it to true and is the default. The native parser separates thinking from the final answer. The published options only supply request parameters. They do not execute any tools.

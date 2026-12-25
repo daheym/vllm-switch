@@ -6,10 +6,11 @@ import hashlib
 import json
 
 import gb10
-from runtime import QWEN35_REPO, Problem
+from runtime import MUSE_REPO, QWEN35_REPO, Problem
 
 EFFORTS = {
     gb10.CHECKPOINT.lower(): ("low", "high", "max"),
+    MUSE_REPO.lower(): ("low", "high", "xhigh"),
     "radixark/qwen4-35b-a3b-nvfp4": ("low", "high", "xhigh"),
     "thinkingmachines/inkling-2-mini": ("low", "high", "max"),
 }

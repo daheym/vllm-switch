@@ -631,7 +631,7 @@ function showDetails(m) {
   const info = [
     ['Container', m.name], ['Image', m.image], ['Weights', m.repo],
     ...(m.profile?.startsWith('nemochonk') ? [['Launch profile', state.profiles?.[m.profile] || state.tuned_profiles?.[m.profile] || (m.unverified ? m.profile : 'Mistral · NemoChonk Nano')]] : []),
-    ...(m.profile === 'gemma4' || m.profile === 'qwen35' ? [['Launch profile', state.tool_profiles[m.profile].title]] : []),
+    ...(state.tool_profiles?.[m.profile] && m.profile !== 'nemochonk' ? [['Launch profile', state.tool_profiles[m.profile].title]] : []),
     ...(m.profile === 'tools' ? [['Tool parser', m.tool_parser], ['Reasoning parser', m.reasoning_parser || 'Off']] : []),
     ...(m.draft_tokens ? [['MTP draft tokens', m.fixed_profile ? '2 for 1–4 chats, 1 for 5–10' : m.draft_tokens], ['Batch token limit', m.batch_tokens.toLocaleString()]] : []),
     ['Docker restart', m.restart_policy || 'no'],
@@ -642,7 +642,7 @@ function showDetails(m) {
     ['API endpoint', m.endpoint && `http://${m.endpoint.join(':')}/v1`],
     ['LoRA', m.lora_rank ? `${m.lora_runtime ? 'Live loading' : 'Startup only'} · Rank ≤ ${m.lora_rank}` : 'Disabled'],
     ...(m.internal_url ? [['Open WebUI API', m.internal_url]] : []),
-    ['Context', m.context && m.context.toLocaleString() + ' tokens'],
+    ['Context', m.context ? m.context.toLocaleString() + ' tokens' : 'Auto'],
     ['Active requests', m.requests], ['Sleep mode', m.sleep_supported ? 'Available' : 'Unavailable']
   ];
   popup(m.title, `<dl>${info.map(([key,val]) => `<div><dt>${key}</dt>
@@ -1149,8 +1149,10 @@ function setupProfile(form, nemoRepo, model, gb10) {
   for (const [key, preset] of Object.entries(presets)) profile.add(new Option(preset.title, key));
   profile.add(new Option('Tool calling · choose parsers', 'tools'));
   for (const [value, title] of Object.entries(variants)) profile.add(new Option(title, value));
-  const stock = [...image.options].find(o => o.value !== gb10);
+  const stockImages = [...image.options].filter(o => o.value !== gb10);
+  const stock = stockImages.find(o => o.value !== presets.muse_glimmer?.image) || stockImages[0];
   let stockImage = model?.image !== gb10 && model?.image || stock?.value;
+  if (!model && stock) image.value = stock.value;
   let customName = false;
   const editedLimits = new Set();
   for (const field of [budget, context]) field.addEventListener('input', () => editedLimits.add(field));
@@ -1163,12 +1165,16 @@ function setupProfile(form, nemoRepo, model, gb10) {
   const updateParsers = setupParsers(form, model);
   const update = () => {
     const nemo = isNemo(), fast = optimized();
+    const muse = profile.value === 'muse_glimmer';
     const match = suggested();
-    note.hidden = !nemo && profile.value !== 'standard';
+    context.required = !muse;
+    context.placeholder = muse ? 'Auto' : '';
+    note.hidden = !nemo && !muse && profile.value !== 'standard';
     form.querySelector('.cache-only').hidden = fast;
     tuning.hidden = !fast;
     for (const select of tuning.querySelectorAll('select')) select.disabled = !fast;
-    note.textContent = fast ? 'Uses the pinned local image and read-only NemoChonk checkpoint. Quantizes at startup. No extra weights download. Run alone first.' :
+    note.textContent = muse ? 'Use ' + presets.muse_glimmer.image + ' or a compatible build. DFlash uses the NVFP4 assistant with 15 draft tokens. Leave context blank for automatic sizing.' :
+      fast ? 'Uses the pinned local image and read-only NemoChonk checkpoint. Quantizes at startup. No extra weights download. Run alone first.' :
       nemo ? stockHelp : match ? 'Tool calling is off. Select ' + presets[match].title + ' to enable it.' :
       repo.value.includes('/') ? 'No matching profile. For automatic tool calling, choose parsers under Launch profile.' :
       'Enter a model ID to match a profile, or choose parsers for automatic tool calling.';
@@ -1190,10 +1196,16 @@ function setupProfile(form, nemoRepo, model, gb10) {
   form.addEventListener('adapterschange', update);
   function applyProfile() {
     const e2b = profile.value === 'gemma4' && matches(presets.gemma4.repos[0]);
-    if (!model || !matches(model.repo)) {
-      if (!editedLimits.has(budget)) budget.value = isNemo() ? 65 : profile.value === 'qwen35' || e2b ? 15 : budget.defaultValue;
-      if (!editedLimits.has(context)) context.value = isNemo() ? 262144 : profile.value === 'qwen35' ? 131072 : e2b ? 128000 : context.defaultValue;
-    }
+    const muse = profile.value === 'muse_glimmer';
+    const preferred = presets[profile.value]?.image;
+    if (preferred && stockImages.some(o => o.value === preferred)) image.value = preferred;
+    else if (!optimized() && stockImage) image.value = stockImage;
+    const saved = [budget.defaultValue, context.defaultValue || (muse ? '' : 32768)];
+    const [memory, tokens] = model && matches(model.repo) ? saved :
+      muse ? [70, ''] : isNemo() ? [65, 262144] : profile.value === 'qwen35' ? [15, 131072] :
+      e2b ? [15, 128000] : saved;
+    if (!editedLimits.has(budget)) budget.value = memory;
+    if (!editedLimits.has(context)) context.value = tokens;
     update();
   }
   for (const option of profile.options) {
@@ -1275,7 +1287,7 @@ function trackSettings(form, model, nemoRepo, gb10) {
         (!draftTokens || draftTokens.disabled || (Number(draftTokens.value) === (model.draft_tokens ?? 3) &&
           Number(batchTokens.value) === (model.batch_tokens ?? 8192))) &&
         (!form.elements.offline || form.elements.offline.checked === !!model.offline) &&
-        input.valueAsNumber === Math.round(model.budget * 100) && context.valueAsNumber === model.context &&
+        input.valueAsNumber === Math.round(model.budget * 100) && (context.value ? context.valueAsNumber : null) === model.context &&
         (!port || port.valueAsNumber === model.endpoint?.[1]) &&
         (!profile || profile.value === (model.profile || 'standard')) &&
         (!image || image.value === model.image) && (!repo || repo.value.trim() === model.repo);
@@ -1288,7 +1300,8 @@ function trackSettings(form, model, nemoRepo, gb10) {
 function readSettings(form) {
   const data = Object.fromEntries(form);
   if (data.profile) data.offline = form.has('offline') || data.profile.startsWith('nemochonk-');
-  for (const k of ['port','budget','context','draftTokens','batchTokens']) if (k in data) data[k] = Number(data[k]);
+  for (const k of ['port','budget','draftTokens','batchTokens']) if (k in data) data[k] = Number(data[k]);
+  data.context = data.profile === 'muse_glimmer' && data.context === '' ? 'auto' : Number(data.context);
   if (data.repo) data.repo = data.repo.trim();
   return data;
 }

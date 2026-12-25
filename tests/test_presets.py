@@ -115,6 +115,7 @@ class ReasoningTests(unittest.TestCase):
     def test_family_effort_mapping(self):
         for repo, effort in (
             (gb10.CHECKPOINT, "max"),
+            ("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "xhigh"),
             ("RadixArk/Qwen4-35B-A3B-NVFP4", "xhigh"),
             ("thinkingmachines/Inkling-2-Mini", "max"),
         ):

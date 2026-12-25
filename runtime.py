@@ -498,6 +498,8 @@ class Model:
 IMAGE = "vllm/vllm-openai"
 NEMOCHONK_REPO = gb10.CHECKPOINT
 QWEN35_REPO = "Qwen/Qwen3.5-4B"
+MUSE_REPO = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+MUSE_IMAGE = IMAGE + ":muse-glimmer-15"
 GEMMA4_REPOS = (
     "google/gemma-4-E2B-it",
     "google/gemma-4-E4B-it",
@@ -530,6 +532,35 @@ TOOL_PROFILES = {
             "--enable-auto-tool-choice",
             "--tool-call-parser",
             "qwen3_coder",
+        ),
+    },
+    "muse_glimmer": {
+        "title": "Muse Glimmer 1.5 30B NVFP4 · DFlash",
+        "repos": (MUSE_REPO,),
+        "image": MUSE_IMAGE,
+        "flags": (
+            "--generation-config",
+            "auto",
+            "--tensor-parallel-size",
+            "1",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "muse_glimmer",
+            "--reasoning-parser",
+            "muse_glimmer",
+            "--max-num-seqs",
+            "64",
+            "--speculative-config",
+            json.dumps(
+                {
+                    "method": "dflash",
+                    "model": MUSE_REPO + "-assistant",
+                    "num_speculative_tokens": 15,
+                },
+                separators=(",", ":"),
+            ),
+            # Avoid profiling a 600-frame video on every switch. Keep vision enabled.
+            "--skip-mm-profiling",
         ),
     },
     "nemochonk": {
@@ -816,12 +847,14 @@ def check_parsers(image, args, *, manual):
         )
 
 
-def validate_limits(budget, context):
+def validate_limits(budget, context, *, allow_auto=False):
     if not (
         type(budget) is int
         and 1 <= budget <= 100
-        and type(context) is int
-        and 128 <= context <= 2097152
+        and (
+            (allow_auto and context == "auto")
+            or (type(context) is int and 128 <= context <= 2097152)
+        )
     ):
         raise Problem("Use 1–100% memory and a context of 128–2,097,152 tokens.")
 
@@ -862,7 +895,7 @@ def server_command(
         raise Problem("Custom parsers require the manual tool calling profile.")
     if profile == "standard":
         return [*args, "--load-format", "safetensors"]
-    if profile in ("gemma4", "qwen35"):
+    if profile in ("gemma4", "qwen35", "muse_glimmer"):
         settings = TOOL_PROFILES[profile]
         if repo.lower() not in (model.lower() for model in settings["repos"]):
             raise Problem("Choose a launch profile that matches the model ID.")
@@ -968,10 +1001,10 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
         raise Problem(
             "Choose a lowercase container name with letters, digits, hyphens or underscores."
         )
-    validate_limits(budget, context)
     profile = data.get("profile", previous.profile if previous else "standard")
     if not isinstance(profile, str):
         raise Problem("Choose a valid launch profile.")
+    validate_limits(budget, context, allow_auto=profile == "muse_glimmer")
     if previous and previous.profile in gb10.TUNED:
         raise Problem("This GB10 profile has fixed settings. Add a separate variant instead.")
     tuned = profile in gb10.TUNED
@@ -1095,11 +1128,15 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
         info = check_managed(previous)
         if name != previous.name or previous.alias != alias:
             raise Problem("The container name and served ID must stay the same.")
+        # A stopped server has no resolved token count for --max-model-len auto.
+        previous_context = previous.context
+        if previous.profile == "muse_glimmer" and previous_context is None:
+            previous_context = "auto"
         if (
             previous.repo == repo
             and previous.profile == profile
             and previous.image == image
-            and previous.context == context
+            and previous_context == context
             and previous.budget == budget / 100
             and previous.endpoint == (host, port)
             and previous.api_network == shared
@@ -1123,7 +1160,7 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
             previous.repo,
             alias,
             previous.budget,
-            previous.context,
+            previous_context,
             previous.profile,
             drafts=previous.draft_tokens,
             batch=previous.batch_tokens,
@@ -1180,17 +1217,12 @@ def create(data, *, registration=False, previous=None, lan_ip=None, variant_of=N
         "model-webui.created=true",
         *(
             ["--label", f"model-webui.profile={profile}"]
-            if profile in ("qwen35", "gemma4", "tools")
+            if profile == "tools" or profile in TOOL_PROFILES
             else []
         ),
         *(
-            [
-                "--label",
-                "model-webui.profile=nemochonk",
-                "--env",
-                "HF_HUB_DOWNLOAD_TIMEOUT=120",
-            ]
-            if profile == "nemochonk"
+            ["--env", "HF_HUB_DOWNLOAD_TIMEOUT=120"]
+            if profile in ("nemochonk", "muse_glimmer")
             else []
         ),
         *mounts,

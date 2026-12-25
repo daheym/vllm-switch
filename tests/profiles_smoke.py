@@ -20,6 +20,7 @@ from test_gb10 import base
 import auth
 import gb10
 import presets
+import runtime
 from server import SecureServer
 
 
@@ -152,6 +153,53 @@ def exercise(page, url, password, ops):
     assert not errors, errors
 
 
+def check_muse(page, snapshot, ops):
+    dialog = page.locator("dialog")
+    page.locator("#add").click()
+    profile = dialog.locator("[name=profile]")
+    context = dialog.locator("[name=context]")
+    image = dialog.locator("[name=image]")
+    repo = dialog.locator("[name=repo]")
+    expect(image).to_have_value("vllm/vllm-openai:local")
+    repo.fill(runtime.MUSE_REPO)
+    expect(profile).to_have_value("muse_glimmer")
+    expect(image).to_have_value(runtime.MUSE_IMAGE)
+    expect(dialog.locator("[name=budget]")).to_have_value("70")
+    expect(context).to_have_value("")
+    expect(context).to_have_attribute("placeholder", "Auto")
+    expect(dialog.locator(".parser-fields")).to_contain_text("Required parsers found")
+    dialog.locator(".parser-fields summary").click()
+    expect(dialog.locator("pre")).to_contain_text(runtime.MUSE_REPO + "-assistant")
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+    profile.select_option("standard")
+    expect(image).to_have_value("vllm/vllm-openai:local")
+    expect(context).to_have_value("32768")
+    repo.fill("org/other")
+    profile.select_option("muse_glimmer")
+    expect(repo).to_have_value(runtime.MUSE_REPO)
+    with page.expect_response("**/api/action"):
+        dialog.locator("[type=submit]").click()
+    data = ops.submit.call_args.args[0]
+    assert (
+        data["context"] == "auto" and data["budget"] == 70 and data["image"] == runtime.MUSE_IMAGE
+    )
+    assert data["profile"] == "muse_glimmer" and "draftTokens" not in data
+    muse = base("muse", "muse_glimmer")
+    muse.image, muse.repo, muse.alias = runtime.MUSE_IMAGE, runtime.MUSE_REPO, "muse"
+    muse.budget, muse.context = 0.7, None
+    with patch.dict(snapshot, models=[muse.public()]):
+        page.reload()
+        page.locator("article .more").click()
+        page.locator("[data-click=edit]").click()
+        expect(profile).to_have_value("muse_glimmer")
+        expect(dialog.locator("[type=submit]")).to_be_disabled()
+        context.fill("131072")
+        with page.expect_response("**/api/action"):
+            dialog.locator("[type=submit]").click()
+        data = ops.submit.call_args.args[0]
+        assert data["action"] == "edit" and data["context"] == 131072
+
+
 def check_tuned(page, snapshot):
     stock, alt = snapshot["models"]
     fast = base("nemo-gb10-fast", "nemochonk-fast")
@@ -267,12 +315,15 @@ def main():
             SecureServer(ipaddress.IPv4Interface("127.0.0.1/8"), 0, ctx, login, ops) as http,
             patch("runtime.snapshot", return_value=snapshot),
             patch("runtime.discover", return_value=([model, alt], "web", "lab")),
-            patch("runtime.images", return_value=[model.image, "vllm/vllm-openai:old", gb10.IMAGE]),
+            patch(
+                "runtime.images",
+                return_value=[runtime.MUSE_IMAGE, model.image, "vllm/vllm-openai:old", gb10.IMAGE],
+            ),
             patch(
                 "runtime.image_parsers",
                 side_effect=lambda image: {
-                    "tools": ["mistral", "hermes", "qwen3_coder", "gemma4"],
-                    "reasoning": ["mistral", "qwen3", "gemma4"],
+                    "tools": ["mistral", "hermes", "qwen3_coder", "gemma4", "muse_glimmer"],
+                    "reasoning": ["mistral", "qwen3", "gemma4", "muse_glimmer"],
                     "gemma4_template": image == model.image,
                 },
             ),
@@ -286,6 +337,7 @@ def main():
                     pg = browser.new_page(viewport={"width": width, "height": 850})
                     pg.set_default_timeout(6000)
                     exercise(pg, f"https://{http.canonical_host}/", password, ops)
+                    check_muse(pg, snapshot, ops)
                     check_tuned(pg, snapshot)
                     check_unverified(pg, snapshot)
                     pg.close()

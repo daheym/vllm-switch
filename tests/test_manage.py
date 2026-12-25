@@ -64,8 +64,8 @@ class ManagedTests(unittest.TestCase):
             (
                 "image_parsers",
                 {
-                    "tools": ["mistral", "qwen3_coder", "gemma4"],
-                    "reasoning": ["mistral", "qwen3", "gemma4"],
+                    "tools": ["mistral", "qwen3_coder", "gemma4", "muse_glimmer"],
+                    "reasoning": ["mistral", "qwen3", "gemma4", "muse_glimmer"],
                     "gemma4_template": True,
                 },
             ),
@@ -124,6 +124,73 @@ class ManagedTests(unittest.TestCase):
         self.assertIn("model-webui.profile=nemochonk", replacement)
         self.assertEqual(runtime.option(replacement, "--max-model-len"), "128000")
         self.assertEqual(runtime.option(replacement, "--load-format"), "mistral")
+
+    def test_muse_glimmer_dflash_and_automatic_context_survive_edits(self):
+        body = {
+            **self.edit,
+            "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+            "profile": "muse_glimmer",
+            "budget": 70,
+            "context": "auto",
+        }
+        for change in (
+            {"repo": body["repo"] + "-assistant"},
+            {"profile": "standard"},
+            {"context": None},
+            {"context": "128000"},
+            {"context": 0},
+            {"budget": True},
+            {"draftTokens": 15},
+            {"toolParser": "hermes"},
+        ):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                self.ops.run({**body, **change})
+        with (
+            patch.dict(self.slots["image_parsers"].return_value, tools=["hermes"]),
+            self.assertRaisesRegex(Problem, "tool-call-parser muse_glimmer"),
+        ):
+            self.ops.run(body)
+        self.docker.assert_not_called()
+        self.ops.run({**body, "action": "create", "port": 8003, "name": "muse"})
+        args = self.docker.call_args.args
+        self.assertIn("model-webui.profile=muse_glimmer", args)
+        self.assertIn("model-webui-cache:/root/.cache/huggingface", args)
+        self.assertIn("--enable-auto-tool-choice", args)
+        self.assertIn("--skip-mm-profiling", args)
+        self.assertFalse({"--privileged", "--ipc=host", "--trust-remote-code"} & set(args))
+        for flag, expected in {
+            "--served-model-name": "muse",
+            "--gpu-memory-utilization": "0.7",
+            "--max-model-len": "auto",
+            "--generation-config": "auto",
+            "--tensor-parallel-size": "1",
+            "--max-num-seqs": "64",
+            "--tool-call-parser": "muse_glimmer",
+            "--reasoning-parser": "muse_glimmer",
+        }.items():
+            self.assertEqual(runtime.option(args, flag), expected)
+        speculative = runtime.option(args, "--speculative-config")
+        self.assertEqual(
+            json.loads(speculative),
+            {
+                "method": "dflash",
+                "model": body["repo"] + "-assistant",
+                "num_speculative_tokens": 15,
+            },
+        )
+        cfg = self.info["Config"]
+        cfg["Labels"]["model-webui.profile"] = "muse_glimmer"
+        cfg["Cmd"] = runtime.server_command(body["repo"], "example", 0.7, "auto", "muse_glimmer")
+        self.models[:] = [Model.from_docker(self.info)]
+        self.assertIsNone(self.models[0].context)
+        with self.assertRaisesRegex(Problem, "Change a model setting"):
+            self.ops.run(body)
+        for context in ("auto", 131072):
+            self.docker.side_effect = ["sha256:local", "new", "", "", ""]
+            self.ops.run({**body, "budget": 55, "context": context})
+            saved = self.docker.call_args_list[-4].args
+            self.assertEqual(runtime.option(saved, "--max-model-len"), str(context))
+            self.assertEqual(runtime.option(saved, "--speculative-config"), speculative)
 
     def test_gemma4_tools_can_replace_a_standard_launch_and_survive_edits(self):
         repo = "google/gemma-4-E2B-it"
