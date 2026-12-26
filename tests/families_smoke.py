@@ -156,10 +156,20 @@ def exercise(page, url, snapshot, submit):
     page.evaluate("() => { navigator.clipboard.writeText = async s => { window.copied = s }; }")
     click(small, "Small options")
     click(small, "Copy Pi JSON")
-    assert json.loads(page.evaluate("window.copied")) == {
+    adapter_entry = {
         "id": "small-adapter",
         "name": "Small · small-adapter",
     }
+    assert json.loads(page.evaluate("window.copied")) == adapter_entry
+    # Neither the public HTTPS address nor an editable chat link should
+    # override a local HTTP provider in Pi.
+    snapshot["webui"] = "https://web.invalid:3000"
+    page.evaluate("localStorage.setItem('switch.webui', 'https://other.invalid')")
+    refresh()
+    click(small, "Small options")
+    click(small, "Copy Pi JSON")
+    assert json.loads(page.evaluate("window.copied")) == adapter_entry
+    page.evaluate("localStorage.removeItem('switch.webui')")
     picker.click()
     dialog.locator('[data-variant="big"]').click()
     expect(page.locator("#card-big .weight")).to_have_text("Base model")
@@ -207,7 +217,7 @@ def exercise(page, url, snapshot, submit):
     expect(cards).to_have_count(2)
     expect(picker).to_contain_text("3 variants · 0 serving")
     expect(page.locator("#card-coder")).to_be_visible()
-    # Export an existing provider's model entry without exposing any connection data.
+    # The preview and clipboard fallback should also inherit Pi's provider.
     name = 'NemoChonk "Nano" <95B> & tools'
     models[:] = [
         {

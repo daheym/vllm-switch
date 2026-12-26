@@ -143,9 +143,36 @@ When Switch registers a new connection for a Switch-managed model, it uses the d
 
 ### Copy a model to Pi
 
-If Pi already connects to Open WebUI, select the desired variant and **Weights**, then use **⋯ → Copy Pi JSON**. Paste the object into the existing provider's `models` array in [Pi's `models.json`](https://docs.pi.dev/latest/models). On Windows the default path is `%USERPROFILE%\.pi\agent\models.json`. Separate entries with commas, or replace the entry with the same ID. Open `/model` in Pi to reload the file.
+Set `"api": "openai-completions"` and `baseUrl` once on the Open WebUI provider in [Pi's `models.json`](https://docs.pi.dev/latest/models). The file defaults to `~/.pi/agent/models.json` or `%USERPROFILE%\.pi\agent\models.json` on Windows. Keep your Open WebUI API key there.
 
-**Model details → Pi models.json** previews the entry. It includes the selected API ID, a friendly name and the context window when known. The NemoChonk profile also declares image input and the [supported reasoning levels](https://recipes.vllm.ai/mistralai/NemoChonk-Nano-95B-A7B-Preview). The export leaves the provider URL and credentials in your existing Pi configuration. If clipboard access is blocked, copy the selected text manually.
+Use the Open WebUI API address with `/api/v1` appended. For example, use `http://192.168.1.50:3000/api/v1` on a trusted LAN where the proxy accepts HTTP model requests, or `https://192.168.1.50:3000/api/v1` for TLS. HTTP exposes the API key and chat contents to anyone who can capture the traffic. Browser sign-in can use HTTPS independently.
+
+Select the desired variant and **Weights**, then use **⋯ → Copy Pi JSON**. Paste the object into that provider's `models` array, replacing any entry with the same ID. Open `/model` in Pi to reload the file. **Model details → Pi models.json** previews the selected ID, name and context window when known. NemoChonk also declares image input and [supported reasoning levels](https://recipes.vllm.ai/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+
+Switch leaves the connection settings on the provider. If you copied an entry that includes `baseUrl` or `api`, remove those fields from that model to inherit the [provider defaults](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md#chat-models). This lets you switch between HTTP and HTTPS for all models in one place.
+
+An HTML **403 Forbidden** with “Request forbidden by administrative rules” can come from the proxy before Open WebUI receives the request. Check the scheme, hostname and port on both the provider and any existing model overrides. A browser redirect from HTTP does not establish that API POST requests are allowed.
+
+#### Optional HTTPS setup for Pi on Windows
+
+Skip this step for HTTP. If Pi reports `SELF_SIGNED_CERT_IN_CHAIN` over HTTPS and Open WebUI uses the same CA as Switch, [copy and verify the public CA](#copy-and-verify-the-certificate-on-your-computer) first. Switch exports a binary DER file. [Node reads extra CAs in PEM format at startup](https://nodejs.org/api/cli.html#node_extra_ca_certsfile). Close Pi and run this in PowerShell with the verified file in Downloads. The setting applies to all Node apps launched by your Windows user, including Pi with any model.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $crt = Join-Path $HOME 'Downloads\vllm-switch-ca.crt'
+    $pem = Join-Path $HOME '.pi\agent\vllm-switch-ca.pem'
+    if ($env:NODE_EXTRA_CA_CERTS -and $env:NODE_EXTRA_CA_CERTS -ne $pem) {
+        throw "Keep your existing CA bundle at $env:NODE_EXTRA_CA_CERTS. Add the Switch CA to a combined PEM first."
+    }
+    $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($crt), 'InsertLineBreaks')
+    Set-Content -LiteralPath $pem -Encoding ascii -Value @('-----BEGIN CERTIFICATE-----', $b64, '-----END CERTIFICATE-----')
+    $env:NODE_EXTRA_CA_CERTS = $pem
+    [Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', $pem, 'User')
+}
+```
+
+Start `pi` from that PowerShell window. Restart any other terminals or editors that launch Pi so they inherit the setting. Repeat after a CA change. If the CA is already trusted in the Windows certificate store, supported versions of Node can also [use the system CA store](https://nodejs.org/learn/http/enterprise-network-configuration).
 
 ### Launch profiles
 

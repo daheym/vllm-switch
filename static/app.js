@@ -596,7 +596,8 @@ function renameModel(m) {
   modal.querySelector('[name=displayName]').select();
 }
 
-// A single entry for an existing Pi provider. Never serialize the entire model.
+// Pi model URLs override the provider, which may use a local SSH tunnel.
+// Leave routing and credentials on the provider for every model.
 function piModelJSON(m) {
   const id = weight(m);
   const entry = {id, name:id === m.alias ? m.title : `${m.title} · ${id}`};
@@ -611,14 +612,15 @@ function piModelJSON(m) {
 }
 
 const piPreview = json => `<textarea class="pi-json" aria-label="Pi model JSON" readonly spellcheck="false">${esc(json)}</textarea>
-  <p class="hint">Paste this object into the models array of your Open WebUI provider in Pi’s models.json. Keep your existing API key.</p>`;
+  <p class="hint">Add or replace this entry in your Open WebUI provider’s models array in Pi’s models.json.
+    Set baseUrl, api and your key once on the provider. Run /model to reload.</p>`;
 
 async function copyPi(button) {
   const json = button.dataset.copy;
   try {
     await navigator.clipboard.writeText(json);
     if (modal.open) button.innerHTML = icon('check', 16) + 'Copied';
-    else toast('Pi model copied. Paste into your Open WebUI provider’s models array.');
+    else toast('Pi model copied. Add or replace it in your Open WebUI provider’s models array.');
   } catch {
     popup('Copy Pi JSON', `<p>Clipboard access is unavailable. Copy the selected JSON manually.</p>
       ${piPreview(json)}<div class="actions"><button type="button" class="secondary" data-click="close">Done</button></div>`);
